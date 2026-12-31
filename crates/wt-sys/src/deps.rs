@@ -533,10 +533,11 @@ fn provision_node(
             cross_volume_fallback,
         });
     }
+    let pre_existing = cache::existing_node_modules(cache_root, ws_dir)?;
     install_node(ws_dir, pm, version)?;
     Ok(ProvisionOutcome {
         state: DepsState::Installed,
-        cross_volume_fallback: cache::populate(cache_root, key, ws_dir)?,
+        cross_volume_fallback: cache::populate(cache_root, key, ws_dir, &pre_existing)?,
     })
 }
 

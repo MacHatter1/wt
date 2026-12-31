@@ -499,9 +499,14 @@ fn discard_passes_volume_deletion_to_compose_only_when_requested() {
     let calls = fs::read_to_string(log).unwrap();
     let calls = calls.lines().collect::<Vec<_>>();
     assert_eq!(calls.len(), 4);
-    assert!(calls[1].starts_with("compose -p my-explicit-project "));
+    assert!(calls[1].starts_with("compose -p my-explicit-project-"));
     assert!(calls[1].ends_with(" down"));
+    assert!(calls[3].starts_with("compose -p my-explicit-project-"));
     assert!(calls[3].ends_with(" down -v"));
+    assert_ne!(
+        calls[1].split_whitespace().nth(2),
+        calls[3].split_whitespace().nth(2)
+    );
 }
 
 #[test]
@@ -1570,14 +1575,18 @@ fn finish_protects_ignored_files_in_both_modes() {
         let (_, path) = opened_workspace(&fixture);
         fs::create_dir_all(path.join("apps/web/node_modules")).unwrap();
         fs::write(path.join("apps/web/node_modules/cache"), "disposable").unwrap();
+        fs::create_dir_all(path.join("src/target")).unwrap();
+        fs::write(path.join("src/target/.env.local"), "nested secret").unwrap();
         fs::write(path.join(".env.local"), "edited locally").unwrap();
         fs::write(path.join("apps/web/dev.private"), "private notes").unwrap();
         let denied = error_payload(wt(&path, &["finish", mode, "--json"]), "E_DIRTY_WORKTREE");
         assert!(denied["msg"].as_str().unwrap().contains("--force"));
         let keys = denied["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert_eq!(keys.len(), 3, "{keys:?}");
         assert!(
-            keys.contains(&json!(".env.local")) && keys.contains(&json!("apps/web/dev.private"))
+            keys.contains(&json!(".env.local"))
+                && keys.contains(&json!("apps/web/dev.private"))
+                && keys.contains(&json!("src/target/.env.local"))
         );
         assert_eq!(
             fs::read_to_string(path.join(".env.local")).unwrap(),

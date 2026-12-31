@@ -103,21 +103,63 @@ pub struct LogPage {
 
 const EXECUTION_ENV_KEYS: &[&str] = &[
     "PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
     "IFS",
     "ENV",
     "BASH_ENV",
     "ZDOTDIR",
     "SHELL",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_SSH_COMMAND",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_HOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GOFLAGS",
+    "GOPATH",
+    "GOBIN",
+    "CC",
+    "CXX",
+    "LD",
+    "AR",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
 ];
+
+const EXECUTION_ENV_PREFIXES: &[&str] = &[
+    "DYLD_",
+    "LD_",
+    "GIT_",
+    "NPM_CONFIG_",
+    "YARN_",
+    "PNPM_",
+    "UV_",
+];
+
+fn is_execution_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    EXECUTION_ENV_KEYS.contains(&upper.as_str())
+        || EXECUTION_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
 
 pub fn load_env_file(path: &Path) -> WtResult<BTreeMap<String, String>> {
     let raw = match fs::read_to_string(path) {
@@ -163,11 +205,7 @@ pub fn load_env_file(path: &Path) -> WtResult<BTreeMap<String, String>> {
                 .find(|((_, previous), (_, ch))| previous.is_whitespace() && *ch == '#')
                 .map_or(value, |(_, (index, _))| value[..index].trim_end()),
         };
-        if path.file_name().is_some_and(|name| name == ".env.wt")
-            && EXECUTION_ENV_KEYS
-                .iter()
-                .any(|blocked| key.eq_ignore_ascii_case(blocked))
-        {
+        if path.file_name().is_some_and(|name| name == ".env.wt") && is_execution_env_key(key) {
             continue;
         }
         env.insert(key.to_owned(), value.to_owned());

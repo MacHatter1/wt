@@ -307,7 +307,10 @@ impl Recipe {
                 }
                 Err(err) => return Err(err),
             };
-            if name.as_os_str().as_encoded_bytes().starts_with(b".env") {
+            if name
+                .file_name()
+                .is_some_and(|file| file.as_encoded_bytes().starts_with(b".env"))
+            {
                 secrets.extend(wt_exec::load_env_file(&file)?.into_values());
             } else if let Ok(contents) = fs::read_to_string(file) {
                 for line in contents
@@ -1634,20 +1637,8 @@ fn service_identity(service: &ServiceOwnership) -> Option<ProcessIdentity> {
     })
 }
 
-fn legacy_service_is_alive(service: &ServiceOwnership) -> bool {
-    service.started_at_us.is_none()
-        && service.boot_id.is_none()
-        && service.pid > 1
-        && i32::try_from(service.pid) == Ok(service.pgid)
-        && wt_exec::is_process_alive(service.pid)
-        && wt_exec::process_pgid(service.pid) == Some(service.pgid)
-}
-
 fn service_is_alive(service: &ServiceOwnership) -> bool {
-    service_identity(service).map_or_else(
-        || legacy_service_is_alive(service),
-        |identity| wt_exec::verify_process_identity(&identity),
-    )
+    service_identity(service).is_some_and(|identity| wt_exec::verify_process_identity(&identity))
 }
 
 fn service_state(service: ServiceOwnership, alive: bool) -> ServiceState {
@@ -1671,14 +1662,9 @@ pub(crate) fn services(store: &Store, id: &str) -> WtResult<Vec<ServiceState>> {
         .collect())
 }
 
-pub(crate) fn stop_service(service: &ServiceOwnership, grace: Duration) -> WtResult<()> {
+pub(crate) fn stop_service(service: &ServiceOwnership, _grace: Duration) -> WtResult<()> {
     if let Some(identity) = service_identity(service) {
         wt_exec::stop_verified_service(&identity)?;
-    } else if legacy_service_is_alive(service) {
-        let result = wt_exec::stop_owned_service(service.pid, service.pgid, grace);
-        if legacy_service_is_alive(service) {
-            result?;
-        }
     }
     Ok(())
 }

@@ -535,7 +535,7 @@ fn command_adapters_with_fixture_executables() {
         let recorded = fs::read_to_string(root.join("commands")).unwrap();
         let expected = format!(
             "docker compose -f {} config --services\n\
-             docker compose -p configured-project -f {} -f {} down\n\
+             docker compose -p configured-project-id -f {} -f {} down\n\
              docker compose -p repo-id -f {} -f {} down -v\n\
              pnpm install --frozen-lockfile --offline\n\
              pnpm install --frozen-lockfile\n\

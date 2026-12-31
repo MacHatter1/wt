@@ -181,7 +181,27 @@ fn discover_node_modules(
     Ok(())
 }
 
-pub(super) fn populate(root: &Path, key: &str, workspace: &Path) -> WtResult<bool> {
+pub(super) fn existing_node_modules(root: &Path, workspace: &Path) -> WtResult<Vec<PathBuf>> {
+    let workspace = workspace.canonicalize()?;
+    let cache_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut paths = Vec::new();
+    discover_node_modules(
+        &workspace,
+        Path::new(""),
+        &cache_root,
+        MAX_DISCOVERY_DEPTH,
+        &mut paths,
+    )?;
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+pub(super) fn populate(
+    root: &Path,
+    key: &str,
+    workspace: &Path,
+    pre_existing: &[PathBuf],
+) -> WtResult<bool> {
     let entry = root.join(key);
     if entry.is_dir() {
         return Ok(false);
@@ -195,6 +215,7 @@ pub(super) fn populate(root: &Path, key: &str, workspace: &Path) -> WtResult<boo
         MAX_DISCOVERY_DEPTH,
         &mut paths,
     )?;
+    paths.retain(|path| !pre_existing.iter().any(|existing| existing == path));
     if paths.is_empty() {
         return Ok(false);
     }

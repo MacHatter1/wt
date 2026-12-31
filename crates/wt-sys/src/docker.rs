@@ -29,10 +29,8 @@ pub fn compose_project_name(repo_name: &str, ws_id: &str) -> String {
 }
 
 pub fn resolve_compose_project(config: &ComposeConfig, repo_name: &str, ws_id: &str) -> String {
-    config
-        .project
-        .clone()
-        .unwrap_or_else(|| compose_project_name(repo_name, ws_id))
+    let base = config.project.as_deref().unwrap_or(repo_name);
+    compose_project_name(base, ws_id)
 }
 
 pub fn write_compose_override(

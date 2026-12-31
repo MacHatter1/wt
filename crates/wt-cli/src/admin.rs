@@ -542,17 +542,52 @@ fn uninstall_hook(repo: &Repo, meta: &HookInstallMeta) -> WtResult<()> {
             fs::remove_file(path)?;
         }
     }
-    if let Some(path) = &meta.prev_local_hooks_path {
-        set_hooks_dir(repo, Path::new(path))?;
-    } else {
-        let output = git_command(&repo.root)
-            .args(["config", "--local", "--unset-all", "core.hooksPath"])
-            .output()?;
-        if !output.status.success() && output.status.code() != Some(5) {
-            return Err(error(
-                ErrorCode::GitFailed,
-                "Could not unset local core.hooksPath",
-            ));
+    let current_local = git_command(&repo.root)
+        .args(["config", "--local", "--get", "core.hooksPath"])
+        .output()?;
+    let current_local = current_local
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&current_local.stdout)
+                .trim()
+                .to_owned()
+        })
+        .filter(|value| !value.is_empty());
+    let expected_local = meta
+        .wrapper_dir
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| {
+            meta.prev_effective_hooks_path.as_ref().and_then(|path| {
+                let candidate = Path::new(path);
+                if candidate.is_absolute() {
+                    Some(path.clone())
+                } else {
+                    resolve_hook_dir(&repo.root.join(candidate))
+                        .ok()
+                        .map(|resolved| resolved.to_string_lossy().into_owned())
+                }
+            })
+        });
+    let hooks_path_still_managed = match (&current_local, &expected_local) {
+        (Some(current), Some(expected)) => current == expected,
+        (None, None) => true,
+        _ => false,
+    };
+    if hooks_path_still_managed {
+        if let Some(path) = &meta.prev_local_hooks_path {
+            set_hooks_dir(repo, Path::new(path))?;
+        } else {
+            let output = git_command(&repo.root)
+                .args(["config", "--local", "--unset-all", "core.hooksPath"])
+                .output()?;
+            if !output.status.success() && output.status.code() != Some(5) {
+                return Err(error(
+                    ErrorCode::GitFailed,
+                    "Could not unset local core.hooksPath",
+                ));
+            }
         }
     }
     Ok(())
@@ -942,10 +977,12 @@ fn disposable(name: &str) -> bool {
     name == ".env.wt"
         || name.starts_with(".wt/")
         || name.rsplit('/').next() == Some(".DS_Store")
-        || name.rsplit_once('/').is_some_and(|(dirs, _)| {
-            dirs.split('/')
-                .any(|dir| matches!(dir, "node_modules" | ".venv" | "target"))
-        })
+        || matches!(name, "node_modules" | ".venv" | "target")
+        || name.starts_with("node_modules/")
+        || name.starts_with(".venv/")
+        || name.starts_with("target/")
+        || name.ends_with("/node_modules")
+        || name.ends_with("/node_modules/")
 }
 
 fn stop_runtime(repo: &Repo, record: &WorkspaceRecord, delete_volumes: bool) -> WtResult<()> {
