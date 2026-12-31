@@ -13,6 +13,7 @@ use wt_core::{
     WorktreeConfig, WtError, WtResult,
 };
 use wt_exec::ProvisionLock;
+use wt_sys::DiskReport;
 
 use crate::{
     Finish, error, git, git_command, path_or_cwd, shell_quote,
@@ -1090,6 +1091,120 @@ fn reconcile(repo: &Repo, apply: bool) -> WtResult<Value> {
     }))
 }
 
+pub fn disk() -> WtResult<DiskReport> {
+    let repo = Repo::discover(&path_or_cwd(None)?)?;
+    let mut roots = wt_sys::worktree_list_porcelain(&repo.root)?
+        .into_iter()
+        .filter(|entry| entry.path.is_dir())
+        .map(|entry| (worktree_label(&entry), entry.path))
+        .collect::<Vec<_>>();
+    // Git allows one worktree per branch, but detached worktrees can share a directory name.
+    let mut uses = BTreeMap::new();
+    for (label, _) in &roots {
+        *uses.entry(label.clone()).or_insert(0) += 1;
+    }
+    for (label, path) in &mut roots {
+        if uses[label] > 1 {
+            *label = path.display().to_string();
+        }
+    }
+    let cache = wt_sys::default_dep_cache_root();
+    if cache.is_dir() {
+        roots.push(("dependency cache".to_owned(), cache));
+    }
+    let roots = roots
+        .iter()
+        .map(|(label, path)| (label.as_str(), path.as_path()))
+        .collect::<Vec<_>>();
+    wt_sys::analyze_disk_usage(&roots)
+}
+
+fn worktree_label(entry: &wt_sys::GitWorktreeEntry) -> String {
+    match (&entry.branch, entry.path.file_name()) {
+        (Some(branch), _) => branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch)
+            .to_owned(),
+        (None, Some(name)) => name.to_string_lossy().into_owned(),
+        (None, None) => entry.path.display().to_string(),
+    }
+}
+
+pub fn disk_json(report: &DiskReport) -> Value {
+    let entries = report
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "label": entry.label,
+                "path": entry.path.to_string_lossy(),
+                "apparent_bytes": entry.apparent_bytes,
+                "reclaimable_bytes": entry.reclaimable_bytes,
+                "shared_bytes": entry.shared_bytes,
+                "file_count": entry.file_count,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "exact_physical": report.exact_physical,
+        "totals": {
+            "apparent_bytes": report.apparent_bytes,
+            "physical_bytes": report.physical_bytes,
+            "cow_saved_bytes": report.cow_saved_bytes,
+        },
+        "entries": entries,
+    })
+}
+
+pub fn disk_human(report: &DiskReport) -> Value {
+    let width = report
+        .entries
+        .iter()
+        .map(|entry| entry.label.chars().count())
+        .fold("WORKSPACE".len(), usize::max);
+    let row = |label: &str, apparent: &str, reclaimable: &str, shared: &str| {
+        format!("{label:<width$}  {apparent:>13}  {reclaimable:>11}  {shared:>10}\n")
+    };
+    let mut output = row("WORKSPACE", "APPARENT (du)", "RECLAIMABLE", "SHARED");
+    for entry in &report.entries {
+        output += &row(
+            &entry.label,
+            &human_bytes(entry.apparent_bytes),
+            &human_bytes(entry.reclaimable_bytes),
+            &human_bytes(entry.shared_bytes),
+        );
+    }
+    for (label, bytes) in [
+        ("Total apparent", report.apparent_bytes),
+        ("Actual physical on disk", report.physical_bytes),
+        ("Saved by APFS CoW", report.cow_saved_bytes),
+    ] {
+        output += &format!("\n{:<24} {:>10}", format!("{label}:"), human_bytes(bytes));
+    }
+    if !report.exact_physical {
+        output +=
+            "\n\nSome files could not be mapped to disk blocks, so these figures are estimates.";
+    }
+    Value::String(output)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = "KiB";
+    for next in ["MiB", "GiB", "TiB"] {
+        // Compare the rounded value so that nothing prints as "1024.0".
+        if value < 1023.95 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
+
 pub fn doctor(agents: bool, probe: bool) -> WtResult<Value> {
     let repo = Repo::discover(&path_or_cwd(None)?)?;
     let version = wt_sys::git_version()?;
@@ -1119,4 +1234,26 @@ pub fn doctor(agents: bool, probe: bool) -> WtResult<Value> {
         "leases": workspace::port_map(&repo)?,
         "agents": agents.then_some(POINTER),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_bytes;
+
+    #[test]
+    fn byte_sizes_change_unit_at_boundaries() {
+        for (bytes, expected) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            ((1 << 20) - 1, "1.0 MiB"),
+            (1 << 20, "1.0 MiB"),
+            (1 << 30, "1.0 GiB"),
+            (1 << 40, "1.0 TiB"),
+            (1 << 50, "1024.0 TiB"),
+        ] {
+            assert_eq!(human_bytes(bytes), expected, "{bytes}");
+        }
+    }
 }

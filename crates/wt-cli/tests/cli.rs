@@ -2365,3 +2365,114 @@ fn cli_identifies_this_wt_and_hides_the_hook_flag() {
     );
     assert!(!checked(fixture.wt(&["adopt", "--help"])).contains("--from-hook"));
 }
+
+#[test]
+fn disk_reports_clone_sharing_across_worktrees() {
+    const SIZE: u64 = 2 * 1024 * 1024;
+    let fixture = Fixture::new();
+    let linked = fixture.temp.path().canonicalize().unwrap().join("linked");
+    let nested = fixture.repo.join("nested");
+    for (branch, path) in [("feature", &linked), ("inner", &nested)] {
+        checked(git(
+            &fixture.repo,
+            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+        ));
+    }
+    // A registered worktree whose directory is gone must not break the report.
+    let gone = fixture.temp.path().join("gone");
+    checked(git(
+        &fixture.repo,
+        &["worktree", "add", "--detach", gone.to_str().unwrap()],
+    ));
+    fs::remove_dir_all(&gone).unwrap();
+    let cache = fixture.temp.path().join("Library/Caches/wt/deps");
+    fs::create_dir_all(&cache).unwrap();
+
+    let source = cache.join("blob");
+    fs::write(&source, vec![7; SIZE as usize]).unwrap();
+    for root in [&fixture.repo, &linked] {
+        checked(capture(
+            Command::new("/bin/cp")
+                .arg("-c")
+                .arg(&source)
+                .arg(root.join("blob")),
+        ));
+    }
+    fs::write(linked.join("own"), vec![9; SIZE as usize]).unwrap();
+
+    let report = value(&checked(fixture.wt(&["disk", "--json"])));
+    assert_eq!(report["exact_physical"], true);
+    let entries = report["entries"].as_array().unwrap();
+    let labels = entries
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["main", "feature", "inner", "dependency cache"]);
+    assert_eq!(entries[1]["path"], json!(linked));
+    let bytes = |index: usize, field: &str| entries[index][field].as_u64().unwrap();
+    for index in [0, 1, 3] {
+        assert!(bytes(index, "shared_bytes") >= SIZE, "{report}");
+    }
+    assert!(bytes(0, "reclaimable_bytes") < SIZE);
+    assert!((SIZE..2 * SIZE).contains(&bytes(1, "reclaimable_bytes")));
+    assert!(bytes(1, "apparent_bytes") >= 2 * SIZE);
+    assert!(bytes(2, "apparent_bytes") < SIZE);
+    assert_eq!(bytes(3, "apparent_bytes"), SIZE);
+    assert_eq!(bytes(3, "reclaimable_bytes"), 0);
+    assert_eq!(bytes(3, "file_count"), 1);
+    let totals = &report["totals"];
+    let total = |field: &str| totals[field].as_u64().unwrap();
+    assert_eq!(
+        total("apparent_bytes"),
+        (0..entries.len())
+            .map(|index| bytes(index, "apparent_bytes"))
+            .sum::<u64>()
+    );
+    assert_eq!(total("cow_saved_bytes"), 2 * SIZE);
+    assert_eq!(
+        total("physical_bytes"),
+        total("apparent_bytes") - total("cow_saved_bytes")
+    );
+
+    // Any worktree of the repository gives the same view.
+    let human = checked(capture(
+        command(&linked, WT)
+            .arg("disk")
+            .env("HOME", fixture.temp.path()),
+    ));
+    let lines = human.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines[0]
+            .split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect::<Vec<_>>(),
+        ["WORKSPACE", "APPARENT (du)", "RECLAIMABLE", "SHARED"]
+    );
+    assert!(lines[4].starts_with("dependency cache"), "{human}");
+    assert!(lines[4].ends_with("2.0 MiB"), "{human}");
+    assert!(
+        lines[1..5].iter().all(|line| line.len() == lines[0].len()),
+        "{human}"
+    );
+    for label in [
+        "Total apparent:",
+        "Actual physical on disk:",
+        "Saved by APFS CoW:",
+    ] {
+        assert!(lines.iter().any(|line| line.starts_with(label)), "{human}");
+    }
+    assert!(lines.last().unwrap().ends_with("4.0 MiB"), "{human}");
+    assert!(!human.contains("estimates"), "{human}");
+}
+
+#[test]
+fn disk_outside_a_repository_reports_a_structured_error() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = wt(temp.path(), &["disk", "--json"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        value(&String::from_utf8(output.stdout).unwrap())["error"]["code"],
+        "E_NOT_A_REPO"
+    );
+}
