@@ -1,0 +1,29 @@
+{
+  "name": "wt-engine",
+  "version": "0.2.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MacHatter1/wt"
+  },
+  "bin": {
+    "wt": "bin/wt.js"
+  },
+  "files": [
+    "bin/wt.js"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "optionalDependencies": {
+    "@wt-engine/darwin-arm64": "0.2.0",
+    "@wt-engine/darwin-x64": "0.2.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

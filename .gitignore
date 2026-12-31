@@ -6,3 +6,5 @@
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+/npm/darwin-*/bin/wt
+/npm/*/LICENSE

@@ -75,3 +75,61 @@ jobs:
               --title "wt ${TAG}" \
               --generate-notes
           fi
+
+  publish-npm:
+    needs: publish
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check npm publishing configuration
+        id: npm-auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::notice::NPM_TOKEN is unset. Skipping npm publishing."
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.npm-auth.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.npm-auth.outputs.configured == 'true'
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        if: steps.npm-auth.outputs.configured == 'true'
+        with:
+          pattern: wt-*-apple-darwin
+          path: artifacts
+          merge-multiple: true
+      - name: Stage npm packages
+        id: npm-packages
+        if: steps.npm-auth.outputs.configured == 'true'
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          stage_dir=$(mktemp -d "${RUNNER_TEMP}/wt-npm.XXXXXX")
+          mkdir "$stage_dir/arm64" "$stage_dir/x64"
+          tar -xzf "artifacts/wt-${TAG}-aarch64-apple-darwin.tar.gz" -C "$stage_dir/arm64" ./wt
+          tar -xzf "artifacts/wt-${TAG}-x86_64-apple-darwin.tar.gz" -C "$stage_dir/x64" ./wt
+          node scripts/prepare-npm.mjs --version "${TAG#v}" --out-dir "$stage_dir/packages" \
+            --arm64 "$stage_dir/arm64/wt" --x64 "$stage_dir/x64/wt"
+          echo "path=$stage_dir/packages" >> "$GITHUB_OUTPUT"
+      - name: Publish npm packages
+        if: steps.npm-auth.outputs.configured == 'true'
+        working-directory: ${{ steps.npm-packages.outputs.path }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          tag_args=()
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+            tag_args=(--tag next)
+          fi
+          npm publish ./darwin-arm64 --provenance --access public "${tag_args[@]}"
+          npm publish ./darwin-x64 --provenance --access public "${tag_args[@]}"
+          npm publish ./wt-engine --provenance --access public "${tag_args[@]}"
