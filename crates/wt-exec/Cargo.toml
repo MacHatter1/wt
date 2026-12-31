@@ -1,0 +1,17 @@
+[package]
+name = "wt-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fs2.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wt-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

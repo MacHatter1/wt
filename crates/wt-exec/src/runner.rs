@@ -1,0 +1,321 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use regex::bytes::Regex;
+use wt_core::{ErrorCode, WtResult};
+
+use crate::log::{create_regular_log_no_follow, open_read_no_follow};
+use crate::{error, reduce_output, strip_ansi_and_progress, validate_component};
+
+const CAPTURE_LIMIT: usize = 256 * 1024;
+const REDACTED: &[u8] = b"[REDACTED]";
+
+struct Capture {
+    log: BufWriter<File>,
+    pattern: Option<Regex>,
+    overlap: usize,
+    pending: Vec<u8>,
+    preview: Vec<u8>,
+    truncated: bool,
+}
+
+impl Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.log.write_all(bytes)?;
+        let retained = bytes.len().min(CAPTURE_LIMIT - self.preview.len());
+        self.preview.extend_from_slice(&bytes[..retained]);
+        self.truncated |= retained < bytes.len();
+        Ok(())
+    }
+
+    fn push(&mut self, bytes: &[u8], eof: bool) -> io::Result<()> {
+        if self.pattern.is_none() {
+            return self.write(bytes);
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(bytes);
+        let safe_end = if eof {
+            pending.len()
+        } else {
+            pending.len().saturating_sub(self.overlap)
+        };
+        let pattern = self.pattern.clone();
+        let mut written = 0;
+        for matched in pattern
+            .iter()
+            .flat_map(|pattern| pattern.find_iter(&pending))
+            .take_while(|m| m.start() < safe_end)
+        {
+            self.write(&pending[written..matched.start()])?;
+            self.write(REDACTED)?;
+            written = matched.end();
+        }
+        let consumed = safe_end.max(written);
+        self.write(&pending[written..consumed])?;
+        pending.copy_within(consumed.., 0);
+        pending.truncate(pending.len() - consumed);
+        self.pending = pending;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub cwd: PathBuf,
+    pub cmd: String,
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogPage {
+    pub lines: Vec<String>,
+    pub next_cursor: Option<usize>,
+    pub eof: bool,
+    pub total_lines: usize,
+    pub truncated: bool,
+}
+
+pub fn load_env_file(path: &Path) -> WtResult<BTreeMap<String, String>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut env = BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let invalid = || {
+            error(
+                ErrorCode::InvalidArgs,
+                format!("Invalid .env.wt line {}", index + 1),
+            )
+        };
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+        let key = key.trim();
+        if key.is_empty()
+            || key.as_bytes()[0].is_ascii_digit()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || value.contains('\0')
+        {
+            return Err(invalid());
+        }
+        let value = value.trim();
+        let value = match value.chars().next() {
+            Some(quote @ ('\'' | '"')) => value
+                .strip_prefix(quote)
+                .and_then(|rest| rest.rsplit_once(quote))
+                .filter(|(_, tail)| tail.trim().is_empty() || tail.trim_start().starts_with('#'))
+                .map(|(content, _)| content)
+                .ok_or_else(invalid)?,
+            _ => value
+                .char_indices()
+                .zip(value.char_indices().skip(1))
+                .find(|((_, previous), (_, ch))| previous.is_whitespace() && *ch == '#')
+                .map_or(value, |(_, (index, _))| value[..index].trim_end()),
+        };
+        env.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(env)
+}
+
+pub fn run_in_workspace(opts: RunOptions) -> WtResult<wt_core::RunOutput> {
+    run_in_workspace_with_redactions(opts, &[])
+}
+
+/// Runs a command with additional literal secrets to redact from captured output.
+pub fn run_in_workspace_with_redactions(
+    opts: RunOptions,
+    extra_redactions: &[String],
+) -> WtResult<wt_core::RunOutput> {
+    validate_component(&opts.run_id)?;
+    if opts.run_id.len() > 128 {
+        return Err(error(ErrorCode::InvalidArgs, "Run ID exceeds 128 bytes"));
+    }
+    let env = load_env_file(&opts.cwd.join(".env.wt"))?;
+    let relative_log = PathBuf::from(".wt/logs").join(format!("{}.log", opts.run_id));
+    let log = create_regular_log_no_follow(&opts.cwd, &relative_log)?;
+    let mut secrets: Vec<_> = env
+        .values()
+        .filter(|value| value.chars().take(4).count() == 4)
+        .chain(extra_redactions.iter().filter(|value| !value.is_empty()))
+        .collect();
+    secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
+    let overlap = secrets.first().map_or(0, |value| value.len() - 1);
+    let pattern = secrets
+        .into_iter()
+        .map(|value| regex::escape(value))
+        .collect::<Vec<_>>()
+        .join("|");
+    let pattern = if pattern.is_empty() {
+        None
+    } else {
+        Some(Regex::new(&pattern).map_err(|err| {
+            error(
+                ErrorCode::Internal,
+                format!("redaction pattern compile failed: {err}"),
+            )
+        })?)
+    };
+    let mut capture = Capture {
+        log: BufWriter::new(log),
+        pattern,
+        overlap,
+        pending: Vec::new(),
+        preview: Vec::new(),
+        truncated: false,
+    };
+    let start = Instant::now();
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let stderr = OwnedFd::from(writer.try_clone()?);
+    let stdout = OwnedFd::from(writer);
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &opts.cmd])
+        .current_dir(&opts.cwd)
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()?;
+    let mut buf = [0; 8192];
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            // Read bytes already queued at exit without waiting for descendants
+            // that inherited a copy of stdout or stderr.
+            let mut queued: libc::c_int = 0;
+            if unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut queued) } == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let mut queued = (&mut reader).take(queued as u64);
+            loop {
+                let n = queued.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                capture.push(&buf[..n], false)?;
+            }
+            break status;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break child.wait()?,
+            Ok(n) => {
+                capture.push(&buf[..n], false)?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    capture.push(&[], true)?;
+    capture.log.flush()?;
+    let (preview, truncated, pattern) = (
+        capture.preview.as_slice(),
+        capture.truncated,
+        capture.pattern.as_ref(),
+    );
+    let mut preview = preview;
+    if truncated {
+        preview = preview
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(&[], |end| &preview[..=end]);
+    }
+    let clean = strip_ansi_and_progress(&String::from_utf8_lossy(preview));
+    let clean = pattern.map_or_else(
+        || std::borrow::Cow::Borrowed(clean.as_bytes()),
+        |pattern| pattern.replace_all(clean.as_bytes(), REDACTED),
+    );
+    let mut output = reduce_output(
+        &opts.cmd,
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+        &String::from_utf8_lossy(&clean),
+        ms,
+        relative_log,
+    );
+    if truncated {
+        output.truncated = true;
+        if !output.ok && output.cursor.is_none() {
+            output.cursor = Some(preview.iter().filter(|&&byte| byte == b'\n').count());
+        }
+    }
+    Ok(output)
+}
+
+/// Reads a zero-based raw line cursor. A zero-sized page leaves the cursor unchanged.
+pub fn read_log_page(log_path: &Path, cursor: usize, max_lines: usize) -> WtResult<LogPage> {
+    let mut lines = Vec::new();
+    const MAX_LINE_CHARS: usize = 512;
+    const MARKER: &str = "... [truncated]";
+    let mut total_lines = 0;
+    let mut truncated = false;
+    let mut reader = BufReader::new(open_read_no_follow(log_path)?);
+    const PREFIX_BYTES: usize = (MAX_LINE_CHARS + 1) * 4 + 1;
+    let mut prefix = Vec::with_capacity(PREFIX_BYTES);
+    let mut partial_line = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        let end = chunk.is_empty();
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let body_len = newline.unwrap_or(chunk.len());
+        let selected = total_lines >= cursor && lines.len() < max_lines;
+        if selected {
+            let keep = body_len.min(PREFIX_BYTES - prefix.len());
+            prefix.extend_from_slice(&chunk[..keep]);
+        }
+        partial_line |= body_len != 0;
+        reader.consume(body_len + usize::from(newline.is_some()));
+        if newline.is_some() || (end && partial_line) {
+            if selected {
+                let body = if prefix.len() < PREFIX_BYTES {
+                    prefix.strip_suffix(b"\r").unwrap_or(&prefix)
+                } else {
+                    &prefix
+                };
+                let line = String::from_utf8_lossy(body);
+                if line.chars().nth(MAX_LINE_CHARS).is_some() {
+                    let mut excerpt: String =
+                        line.chars().take(MAX_LINE_CHARS - MARKER.len()).collect();
+                    excerpt.push_str(MARKER);
+                    lines.push(excerpt);
+                    truncated = true;
+                } else {
+                    lines.push(line.into_owned());
+                }
+                prefix.clear();
+            }
+            total_lines += 1;
+            partial_line = false;
+        }
+        if end {
+            break;
+        }
+    }
+    let next = cursor.saturating_add(lines.len());
+    let eof = next >= total_lines;
+    Ok(LogPage {
+        lines,
+        next_cursor: (!eof).then_some(next),
+        eof,
+        total_lines,
+        truncated,
+    })
+}
