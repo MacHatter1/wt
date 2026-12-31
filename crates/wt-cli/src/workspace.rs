@@ -773,7 +773,7 @@ pub fn hook_adopt_worker(path: &Path) -> WtResult<()> {
 pub fn hook_adopt(path: Option<&Path>) -> WtResult<()> {
     let worker_deadline = Instant::now() + Duration::from_millis(185);
     let total_deadline = Instant::now() + Duration::from_millis(235);
-    let path = path.unwrap_or_else(|| Path::new("."));
+    let path = path.unwrap_or(Path::new("."));
     let exe = std::env::current_exe()?;
     let mut child = Command::new(&exe)
         .arg("_hook-adopt")

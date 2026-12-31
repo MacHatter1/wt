@@ -238,10 +238,9 @@ pub fn run_in_workspace_with_redactions(
             .map_or(&[], |end| &preview[..=end]);
     }
     let clean = strip_ansi_and_progress(&String::from_utf8_lossy(preview));
-    let clean = pattern.map_or_else(
-        || std::borrow::Cow::Borrowed(clean.as_bytes()),
-        |pattern| pattern.replace_all(clean.as_bytes(), REDACTED),
-    );
+    let clean = pattern.map_or(std::borrow::Cow::Borrowed(clean.as_bytes()), |pattern| {
+        pattern.replace_all(clean.as_bytes(), REDACTED)
+    });
     let mut output = reduce_output(
         &opts.cmd,
         status
