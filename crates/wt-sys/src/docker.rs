@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use wt_core::WtResult;
+use wt_core::{ComposeConfig, WtResult};
 
 const OVERRIDE: &str = ".wt/compose.override.yml";
 const COMPOSE_SOURCE: &str = ".wt/compose.source.json";
@@ -26,6 +26,13 @@ pub fn compose_project_name(repo_name: &str, ws_id: &str) -> String {
     } else {
         name.into()
     }
+}
+
+pub fn resolve_compose_project(config: &ComposeConfig, repo_name: &str, ws_id: &str) -> String {
+    config
+        .project
+        .clone()
+        .unwrap_or_else(|| compose_project_name(repo_name, ws_id))
 }
 
 pub fn write_compose_override(

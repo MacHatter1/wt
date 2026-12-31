@@ -2,15 +2,18 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use wt_core::config::{ensure_contained_in_repo, validate_relative_pattern};
 use wt_core::{
-    DepsState, ErrorCode, RecipeSummary, StructuredError, WorktreeConfig, WtError, WtResult,
+    DependencyAdapterConfig, DependencyStrategy, DepsState, ErrorCode, RecipeSummary,
+    StructuredError, WorktreeConfig, WtError, WtResult,
 };
 
-use crate::apfs::{CloneOutcome, clone_path, exclude_from_time_machine};
+use crate::apfs::exclude_from_time_machine;
+
+mod cache;
+pub use cache::prune_dep_cache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedPackageManager {
@@ -196,24 +199,90 @@ pub fn dependency_targets(
     root: &Path,
     config: Option<&WorktreeConfig>,
 ) -> WtResult<Vec<(DetectedPackageManager, PathBuf)>> {
+    Ok(dependency_targets_with_adapters(root, config)?
+        .into_iter()
+        .map(|target| (target.manager, target.dir))
+        .collect())
+}
+
+#[derive(Debug)]
+pub struct DependencyTarget<'a> {
+    pub manager: DetectedPackageManager,
+    pub dir: PathBuf,
+    pub adapter: Option<&'a DependencyAdapterConfig>,
+}
+
+/// Dependency targets eligible for provisioning, with the adapter that selected each target.
+pub fn dependency_targets_with_adapters<'a>(
+    root: &Path,
+    config: Option<&'a WorktreeConfig>,
+) -> WtResult<Vec<DependencyTarget<'a>>> {
+    Ok(configured_targets(root, config)?
+        .into_iter()
+        .filter(|target| {
+            target
+                .adapter
+                .is_none_or(|adapter| adapter.strategy != DependencyStrategy::Skip)
+        })
+        .collect())
+}
+
+fn adapter_dir(
+    root: &Path,
+    dir: &str,
+    adapter: &DependencyAdapterConfig,
+) -> WtResult<Option<PathBuf>> {
+    match resolve_dependency_dir(root, dir) {
+        Ok(path) => Ok(Some(path)),
+        Err(WtError::Io(err))
+            if err.kind() == io::ErrorKind::NotFound
+                && adapter.strategy == DependencyStrategy::Skip =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn configured_targets<'a>(
+    root: &Path,
+    config: Option<&'a WorktreeConfig>,
+) -> WtResult<Vec<DependencyTarget<'a>>> {
     let mut targets = Vec::new();
     let root_pm = detect_package_manager(root);
     let adapters = config.map(|config| &config.deps);
-    if let Some(name) = root_pm.name()
-        && adapters
+    if let Some(name) = root_pm.name() {
+        let adapter = adapters
             .and_then(|adapters| adapters.get(name))
-            .is_none_or(|adapter| adapter.dir.is_none())
-    {
-        targets.push((root_pm, root.to_path_buf()));
+            .filter(|adapter| adapter.resolved_manager(name) == name)
+            .or_else(|| {
+                adapters.into_iter().flatten().find_map(|(key, adapter)| {
+                    (adapter.dir.is_none() && adapter.resolved_manager(key) == name)
+                        .then_some(adapter)
+                })
+            });
+        if adapter.is_none_or(|adapter| adapter.dir.is_none()) {
+            targets.push(DependencyTarget {
+                manager: root_pm,
+                dir: root.to_path_buf(),
+                adapter,
+            });
+        }
     }
-    for (name, adapter) in adapters.into_iter().flatten() {
+    for (key, adapter) in adapters.into_iter().flatten() {
         let Some(dir) = &adapter.dir else { continue };
-        let path = resolve_dependency_dir(root, dir)?;
-        let pm = DetectedPackageManager::ALL
+        let Some(manager) = DetectedPackageManager::ALL
             .into_iter()
-            .find(|pm| pm.name() == Some(name));
-        if let Some(pm) = pm {
-            targets.push((pm, path));
+            .find(|pm| pm.name() == Some(adapter.resolved_manager(key)))
+        else {
+            continue;
+        };
+        if let Some(dir) = adapter_dir(root, dir, adapter)? {
+            targets.push(DependencyTarget {
+                manager,
+                dir,
+                adapter: Some(adapter),
+            });
         }
     }
     Ok(targets)
@@ -234,17 +303,11 @@ fn succeeded(program: &str, output: std::process::Output) -> WtResult<()> {
     if output.status.success() {
         Ok(())
     } else {
-        let detail = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(160).collect::<String>());
-        let msg = match detail {
-            Some(line) => format!("{program} exited with {}: {line}", output.status),
-            None => format!("{program} exited with {}", output.status),
-        };
-        Err(io::Error::other(msg).into())
+        Err(io::Error::other(format!(
+            "{program} exited with {}. See .wt/provision.log.",
+            output.status
+        ))
+        .into())
     }
 }
 
@@ -461,39 +524,20 @@ fn provision_node(
         install_node(ws_dir, pm, version)?;
         return Ok(DepsState::Installed.into());
     };
+    fs::create_dir_all(cache_root)?;
+    let _lock = cache::lock(cache_root, key, false)?;
     let entry = cache_root.join(key);
-    let cache = entry.join("node_modules");
-    let local = ws_dir.join("node_modules");
-    if fs::symlink_metadata(&cache).is_ok_and(|metadata| metadata.is_dir())
-        && matches!(fs::symlink_metadata(&local), Err(err) if err.kind() == io::ErrorKind::NotFound)
-    {
-        let clone = clone_path(&cache, &local)?;
-        exclude_disposable_dir(&entry);
-        exclude_node_modules(ws_dir);
+    if let Some(cross_volume_fallback) = cache::restore(&entry, ws_dir)? {
         return Ok(ProvisionOutcome {
             state: DepsState::Cloned,
-            cross_volume_fallback: clone == CloneOutcome::CopiedCrossVolume,
+            cross_volume_fallback,
         });
     }
     install_node(ws_dir, pm, version)?;
-    let mut outcome = ProvisionOutcome::from(DepsState::Installed);
-    if fs::symlink_metadata(&local).is_ok_and(|metadata| metadata.is_dir()) && !entry.exists() {
-        fs::create_dir_all(cache_root)?;
-        let staging = staging_dir(cache_root)?;
-        let result = clone_path(&local, &staging.join("node_modules")).and_then(|clone| {
-            match fs::rename(&staging, &entry) {
-                Ok(()) => Ok(clone),
-                Err(_) if fs::symlink_metadata(&cache).is_ok_and(|metadata| metadata.is_dir()) => {
-                    Ok(clone)
-                }
-                Err(err) => Err(err.into()),
-            }
-        });
-        let _ = fs::remove_dir_all(staging);
-        outcome.cross_volume_fallback = result? == CloneOutcome::CopiedCrossVolume;
-        exclude_disposable_dir(&entry);
-    }
-    Ok(outcome)
+    Ok(ProvisionOutcome {
+        state: DepsState::Installed,
+        cross_volume_fallback: cache::populate(cache_root, key, ws_dir)?,
+    })
 }
 
 fn install_node(ws_dir: &Path, pm: DetectedPackageManager, version: Option<&str>) -> WtResult<()> {
@@ -513,32 +557,15 @@ fn install_node(ws_dir: &Path, pm: DetectedPackageManager, version: Option<&str>
     Ok(())
 }
 
-fn staging_dir(cache_root: &Path) -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let name = format!(
-            ".stage-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = cache_root.join(name);
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 pub fn detect_repo_recipe(
     repo_root: &Path,
     config: Option<&WorktreeConfig>,
 ) -> WtResult<RecipeSummary> {
-    let targets = dependency_targets(repo_root, config)?;
+    let targets = configured_targets(repo_root, config)?;
     let (pm, recipe_root) = targets
         .first()
-        .map_or((DetectedPackageManager::None, repo_root), |(pm, root)| {
-            (*pm, root.as_path())
+        .map_or((DetectedPackageManager::None, repo_root), |target| {
+            (target.manager, target.dir.as_path())
         });
     let mut inputs = vec![
         std::env::consts::ARCH.as_bytes().to_vec(),
@@ -585,7 +612,9 @@ pub fn detect_repo_recipe(
     }
     for adapter in config.into_iter().flat_map(|config| config.deps.values()) {
         let Some(dir) = &adapter.dir else { continue };
-        let root = resolve_dependency_dir(repo_root, dir)?;
+        let Some(root) = adapter_dir(repo_root, dir, adapter)? else {
+            continue;
+        };
         inputs.push(dir.as_bytes().to_vec());
         for name in INSTALL_CONFIG_FILES
             .iter()
@@ -652,20 +681,15 @@ pub fn compute_workspace_provision_digest(
 ) -> WtResult<String> {
     let summary = detect_repo_recipe(repo_root, config)?;
     let mut digests = vec![summary.cache_key];
-    for (pm, root) in dependency_targets(repo_root, config)? {
-        let program = pm
-            .name()
-            .expect("dependency targets have a package manager");
-        if root != repo_root
-            && config
-                .and_then(|config| config.deps.get(program))
-                .is_some_and(|adapter| {
-                    adapter.strategy == wt_core::DependencyStrategy::Skip || adapter.run.is_some()
-                })
-        {
+    for target in dependency_targets_with_adapters(repo_root, config)? {
+        if target.adapter.is_some_and(|adapter| adapter.run.is_some()) {
             continue;
         }
-        digests.push(dependency_identity(&root, pm, program)?.digest);
+        let program = target
+            .manager
+            .name()
+            .expect("dependency targets have a package manager");
+        digests.push(dependency_identity(&target.dir, target.manager, program)?.digest);
     }
     if digests.len() == 1 {
         return Ok(digests.remove(0));

@@ -60,6 +60,18 @@ fn git_worktree_lifecycle() {
         Some(format!("refs/heads/{branch}").as_str())
     );
     assert_eq!(entries[1].head, entries[0].head);
+    assert!(!entries[1].locked);
+    for options in [vec![], vec!["--reason", "workspace in use"]] {
+        let mut args = vec!["worktree", "lock"];
+        args.extend(options);
+        args.push(path.to_str().unwrap());
+        git(&repo, &args);
+        let entries = worktree_list_porcelain(&repo).unwrap();
+        assert!(!entries[0].locked);
+        assert!(entries[1].locked);
+        git(&repo, &["worktree", "unlock", path.to_str().unwrap()]);
+        assert!(!worktree_list_porcelain(&repo).unwrap()[1].locked);
+    }
     assert!(!has_unique_commits_beyond(&repo, &branch, "main").unwrap());
 
     git(&path, &["commit", "--allow-empty", "-m", "work"]);
@@ -87,6 +99,72 @@ fn git_worktree_lifecycle() {
     fs::write(path.join("untracked"), b"data").unwrap();
     assert!(worktree_remove(&repo, &path, false).is_err());
     worktree_remove(&repo, &path, true).unwrap();
+}
+
+#[test]
+fn ignored_untracked_files_preserve_git_paths() {
+    let (_sandbox, repo) = repo();
+    git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+    assert!(list_ignored_untracked_files(&repo).unwrap().is_empty());
+    fs::write(repo.join(".gitignore"), "*.local\n/private-db/\n").unwrap();
+    fs::write(repo.join("tracked.local"), b"tracked").unwrap();
+    git(&repo, &["add", "-f", ".gitignore", "tracked.local"]);
+    git(&repo, &["commit", "-m", "track ignored file"]);
+    fs::write(repo.join("tracked.local"), b"edited").unwrap();
+    fs::write(repo.join("ordinary"), b"untracked").unwrap();
+    fs::write(repo.join(".env.local"), b"local config").unwrap();
+    fs::write(repo.join("space and\nnewline.local"), b"local data").unwrap();
+    fs::create_dir(repo.join("private-db")).unwrap();
+    fs::write(repo.join("private-db/data"), b"local database").unwrap();
+    let mut ignored = list_ignored_untracked_files(&repo).unwrap();
+    ignored.sort_unstable();
+    assert_eq!(
+        ignored,
+        [".env.local", "private-db/", "space and\nnewline.local"]
+    );
+}
+
+#[test]
+fn submodule_ignore_config_cannot_hide_local_edits() {
+    let (_submodule_sandbox, source) = repo();
+    fs::write(source.join("tracked"), b"original").unwrap();
+    git(&source, &["add", "tracked"]);
+    git(&source, &["commit", "-m", "add tracked file"]);
+
+    let (_sandbox, repo) = repo();
+    let name = "sub module";
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.to_str().unwrap(),
+            name,
+        ],
+    );
+    git(&repo, &["commit", "-m", "add submodule"]);
+    git(&repo, &["config", "submodule.sub module.ignore", "all"]);
+    let submodule = repo.join(name);
+    assert!(!has_dirty_submodules(&repo).unwrap());
+    fs::write(repo.join("ordinary"), b"superproject data").unwrap();
+    assert!(!has_dirty_submodules(&repo).unwrap());
+    fs::remove_file(repo.join("ordinary")).unwrap();
+
+    fs::write(submodule.join("tracked"), b"edited").unwrap();
+    assert!(!is_dirty(&repo).unwrap());
+    assert!(has_dirty_submodules(&repo).unwrap());
+    git(&submodule, &["add", "tracked"]);
+    assert!(has_dirty_submodules(&repo).unwrap());
+    git(&submodule, &["reset", "--hard", "HEAD"]);
+
+    fs::write(submodule.join("untracked"), b"new").unwrap();
+    assert!(has_dirty_submodules(&repo).unwrap());
+    fs::remove_file(submodule.join("untracked")).unwrap();
+    assert!(!has_dirty_submodules(&repo).unwrap());
+    git(&repo, &["submodule", "deinit", "--", name]);
+    assert!(!has_dirty_submodules(&repo).unwrap());
 }
 
 #[test]
@@ -192,6 +270,12 @@ fn node_cache_uses_tool_versions_and_copies_independently() {
         fs::write(ws.join("package-lock.json"), b"").unwrap();
         fs::write(ws.join("package.json"), b"{}").unwrap();
         let local = ws.join("node_modules");
+        let count_entries = || {
+            fs::read_dir(&cache)
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+                .count()
+        };
         let mut previous_digest = None;
         for (index, (npm, node)) in [
             ("10.0.0", "22.0.0:127"),
@@ -211,7 +295,7 @@ fn node_cache_uses_tool_versions_and_copies_independently() {
                 provision_deps(&ws, pm, &cache, "same recipe").unwrap(),
                 DepsState::Installed
             );
-            assert_eq!(fs::read_dir(&cache).unwrap().count(), index + 1);
+            assert_eq!(count_entries(), index + 1);
             fs::write(local.join("module"), b"changed").unwrap();
             fs::remove_dir_all(&local).unwrap();
             let outcome = provision_deps_with_outcome(&ws, pm, &cache).unwrap();
@@ -271,7 +355,7 @@ fn node_cache_uses_tool_versions_and_copies_independently() {
             assert_eq!(fs::read(legacy.join("module")).unwrap(), b"stale");
             fs::remove_dir_all(&local).unwrap();
         }
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 5);
+        assert_eq!(count_entries(), 5);
 
         fs::write(ws.join("fail-probe"), b"node-abi").unwrap();
         for _ in 0..2 {
@@ -279,7 +363,7 @@ fn node_cache_uses_tool_versions_and_copies_independently() {
             assert_eq!(outcome.state, DepsState::Installed);
             fs::remove_dir_all(&local).unwrap();
         }
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 5);
+        assert_eq!(count_entries(), 5);
         return;
     }
 
@@ -426,8 +510,16 @@ fn command_adapters_with_fixture_executables() {
         assert_eq!(mount["source"], common.to_str().unwrap().replace('$', "$$"));
         assert_eq!(mount["read_only"], true);
 
-        compose_down(&root, "repo-id", false).unwrap();
-        compose_down(&root, "repo-id", true).unwrap();
+        let compose_config = WorktreeConfig::from_toml_str(
+            "[compose]\nfile = 'custom.yml'\nproject = 'configured-project'",
+        )
+        .unwrap()
+        .compose
+        .unwrap();
+        let project = resolve_compose_project(&compose_config, "repo", "id");
+        compose_down(&root, &project, false).unwrap();
+        let default = resolve_compose_project(&wt_core::ComposeConfig::default(), "repo", "id");
+        compose_down(&root, &default, true).unwrap();
 
         for pm in [
             DetectedPackageManager::Pnpm,
@@ -443,7 +535,7 @@ fn command_adapters_with_fixture_executables() {
         let recorded = fs::read_to_string(root.join("commands")).unwrap();
         let expected = format!(
             "docker compose -f {} config --services\n\
-             docker compose -p repo-id -f {} -f {} down\n\
+             docker compose -p configured-project -f {} -f {} down\n\
              docker compose -p repo-id -f {} -f {} down -v\n\
              pnpm install --frozen-lockfile --offline\n\
              pnpm install --frozen-lockfile\n\

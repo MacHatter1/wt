@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -13,6 +14,7 @@ pub struct GitWorktreeEntry {
     /// Full Git ref, such as refs/heads/main.
     pub branch: Option<String>,
     pub prunable: bool,
+    pub locked: bool,
     pub bare: bool,
     pub detached: bool,
 }
@@ -128,6 +130,7 @@ pub fn worktree_list_porcelain(repo_root: &Path) -> WtResult<Vec<GitWorktreeEntr
                 b"HEAD" => entry.head = Some(String::from_utf8_lossy(value).into_owned()),
                 b"branch" => entry.branch = Some(String::from_utf8_lossy(value).into_owned()),
                 b"prunable" => entry.prunable = true,
+                b"locked" => entry.locked = true,
                 b"bare" => entry.bare = true,
                 b"detached" => entry.detached = true,
                 _ => {}
@@ -333,6 +336,58 @@ pub fn is_dirty(wt_path: &Path) -> WtResult<bool> {
         ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
     )?
     .is_empty())
+}
+
+pub fn has_dirty_submodules(worktree: &Path) -> WtResult<bool> {
+    let status = run(
+        worktree,
+        [
+            "status",
+            "--porcelain=v1",
+            "--ignore-submodules=none",
+            "--untracked-files=normal",
+            "--no-renames",
+            "-z",
+        ],
+    )?;
+    let changed: HashSet<_> = status
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.get(3..).filter(|_| !field.starts_with(b"?? ")))
+        .collect();
+    if changed.is_empty() {
+        return Ok(false);
+    }
+
+    let index = run(worktree, ["ls-files", "--stage", "-z"])?;
+    Ok(index
+        .split(|byte| *byte == 0)
+        .filter(|field| field.starts_with(b"160000 "))
+        .filter_map(|field| {
+            field
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .map(|i| &field[i + 1..])
+        })
+        .any(|path| changed.contains(path)))
+}
+
+pub fn list_ignored_untracked_files(worktree: &Path) -> WtResult<Vec<String>> {
+    let status = run(
+        worktree,
+        [
+            "status",
+            "--porcelain=v1",
+            "--ignored=matching",
+            "--untracked-files=normal",
+            "--no-renames",
+            "-z",
+        ],
+    )?;
+    Ok(status
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"!! "))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
 }
 
 pub fn has_unpushed_commits(wt_path: &Path) -> WtResult<bool> {

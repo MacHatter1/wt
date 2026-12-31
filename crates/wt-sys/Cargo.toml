@@ -3,6 +3,9 @@ name = "wt-sys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "macOS APFS cloning, Git worktree plumbing, dependency caches, and Docker Compose integration for wt"
 
 [dependencies]
 globset.workspace = true
@@ -10,7 +13,5 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-wt-core.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+wt-core.workspace = true

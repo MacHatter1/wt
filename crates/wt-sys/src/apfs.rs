@@ -45,8 +45,54 @@ pub fn clone_path(src: &Path, dst: &Path) -> WtResult<CloneOutcome> {
         Err(err) if matches!(err.raw_os_error(), Some(libc::EXDEV | libc::ENOTSUP)) => {}
         Err(err) => return Err(err.into()),
     }
-    copy_path(src, dst)?;
+    copy_fallback(src, dst)?;
     Ok(CloneOutcome::CopiedCrossVolume)
+}
+
+fn copy_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(src)?;
+    if !metadata.is_dir() {
+        return copy_path(src, dst);
+    }
+
+    let parent = dst
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".wt-copy-")
+        .tempdir_in(parent)?;
+    let result = copy_directory_contents(src, staging.path(), metadata.permissions())
+        .and_then(|()| publish_tree(staging.path(), dst));
+    if result.is_ok() {
+        let _ = staging.keep();
+    } else {
+        let _ = remove_disposable_path(staging.path());
+    }
+    result
+}
+
+fn publish_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let from = CString::new(src.as_os_str().as_bytes())?;
+        let to = CString::new(dst.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTSUP) {
+            return Err(err);
+        }
+    }
+    match fs::symlink_metadata(dst) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(src, dst),
+        Err(err) => Err(err),
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    }
 }
 
 fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
@@ -69,17 +115,7 @@ fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
     }
     if metadata.is_dir() {
         fs::create_dir(dst)?;
-        let result = (|| {
-            for entry in fs::read_dir(src)? {
-                let entry = entry?;
-                copy_path(&entry.path(), &dst.join(entry.file_name()))?;
-            }
-            fs::set_permissions(dst, metadata.permissions())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(dst);
-        }
-        return result;
+        return copy_directory_contents(src, dst, metadata.permissions());
     }
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -96,6 +132,47 @@ fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
         let _ = fs::remove_file(dst);
     }
     result
+}
+
+fn copy_directory_contents(src: &Path, dst: &Path, permissions: fs::Permissions) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        copy_path(&entry.path(), &dst.join(entry.file_name()))?;
+    }
+    fs::set_permissions(dst, permissions)
+}
+
+pub(crate) fn remove_disposable_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => match fs::remove_dir_all(path) {
+            #[cfg(unix)]
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                make_directories_removable(path)?;
+                fs::remove_dir_all(path)
+            }
+            result => result,
+        },
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn make_directories_removable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::symlink_metadata(path)?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_directories_removable(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn same_volume(a: &Path, b: &Path) -> WtResult<bool> {
@@ -301,4 +378,69 @@ fn collect_matches(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn directory_fallback_preserves_modes_and_cleans_staging() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let source = sandbox.path().join("src");
+        let parent = sandbox.path().join("output");
+        let destination = parent.join("dst");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/data"), b"content").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::create_dir(&parent).unwrap();
+
+        copy_fallback(&source, &destination).unwrap();
+        assert_eq!(fs::read(destination.join("sub/data")).unwrap(), b"content");
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(destination.join("sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o500
+        );
+        remove_disposable_path(&destination).unwrap();
+
+        fs::create_dir(&destination).unwrap();
+        assert_eq!(
+            copy_fallback(&source, &destination).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::read_dir(&destination).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        remove_disposable_path(&source).unwrap();
+    }
+
+    #[test]
+    fn directory_fallback_does_not_publish_a_partial_tree() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let source = sandbox.path().join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("data"), b"content").unwrap();
+        let fifo = CString::new(source.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let destination = sandbox.path().join("dst");
+        assert_eq!(
+            copy_fallback(&source, &destination).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(sandbox.path()).unwrap().count(), 1);
+    }
 }
