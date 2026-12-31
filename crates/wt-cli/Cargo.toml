@@ -1,8 +1,15 @@
 [package]
 name = "wt-cli"
+description = "Zero-bloat, agent-first Git worktree workspace engine for macOS (APFS CoW, zero daemon, zero sudo)"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "wt"

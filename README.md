@@ -53,10 +53,9 @@ Every number below is measured by [`bench/run_bench.sh`](bench/run_bench.sh) on 
 
 ### 1. Install
 ```bash
-cargo install --path crates/wt-cli
-# or build a release binary:
-cargo build --release -p wt-cli && cp target/release/wt ~/.local/bin/wt
+cargo install --locked --git https://github.com/MacHatter1/wt
 ```
+*(Requires Rust 1.85+ and Git 2.48+ on macOS. Installs the `wt` binary into `~/.cargo/bin/wt`.)*
 
 ### 2. Initialize once in your repository
 ```bash
