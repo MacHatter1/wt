@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, StructuredError, WtError, WtResult};
 
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const DEFAULT_CACHE_MAX_AGE_DAYS: u64 = 14;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorktreeConfig {
     #[serde(default)]
     pub git: GitConfig,
@@ -28,6 +32,7 @@ pub struct WorktreeConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitConfig {
     #[serde(default)]
     pub fsmonitor: bool,
@@ -36,6 +41,7 @@ pub struct GitConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default)]
     pub turbo: bool,
@@ -43,9 +49,24 @@ pub struct CacheConfig {
     pub sccache: bool,
     #[serde(default)]
     pub go_build: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_days: Option<u64>,
+}
+
+impl CacheConfig {
+    pub fn effective_max_bytes(&self) -> u64 {
+        self.max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES)
+    }
+
+    pub fn effective_max_age_days(&self) -> u64 {
+        self.max_age_days.unwrap_or(DEFAULT_CACHE_MAX_AGE_DAYS)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilesConfig {
     #[serde(default)]
     pub clone: Vec<String>,
@@ -63,7 +84,10 @@ pub enum DependencyStrategy {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DependencyAdapterConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     #[serde(default)]
@@ -72,6 +96,12 @@ pub struct DependencyAdapterConfig {
     pub strategy: DependencyStrategy,
     #[serde(default)]
     pub run: Option<String>,
+}
+
+impl DependencyAdapterConfig {
+    pub fn resolved_manager<'a>(&'a self, key: &'a str) -> &'a str {
+        self.manager.as_deref().unwrap_or(key)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

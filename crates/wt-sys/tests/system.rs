@@ -661,6 +661,7 @@ fn sparse_worktree_fsmonitor_and_build_cache_env() {
             turbo: true,
             sccache: true,
             go_build: true,
+            ..Default::default()
         },
         Some(&cache_root),
     )

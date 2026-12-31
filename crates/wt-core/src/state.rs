@@ -165,3 +165,55 @@ pub struct RunOutput {
     pub truncated: bool,
     pub log: PathBuf,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub pgid: i32,
+    pub started_at_us: u64,
+    pub boot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceOwnership {
+    pub name: String,
+    pub pid: u32,
+    pub pgid: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub healthy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLease {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub pid: u32,
+    pub pgid: i32,
+    pub started_at_us: u64,
+    pub boot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookInstallMeta {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_local_hooks_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_effective_hooks_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_post_checkout: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachePruneReport {
+    pub removed_entries: usize,
+    pub removed_staging: usize,
+    pub reclaimed_bytes: u64,
+}

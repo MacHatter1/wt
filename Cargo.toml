@@ -9,10 +9,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 repository = "https://github.com/MacHatter1/wt"
 keywords = ["git", "worktree", "macos", "apfs", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
@@ -32,7 +32,12 @@ tempfile = "3"
 thiserror = "2"
 toml = "0.8"
 
-wt-core = { path = "crates/wt-core" }
-wt-store = { path = "crates/wt-store" }
-wt-sys = { path = "crates/wt-sys" }
-wt-exec = { path = "crates/wt-exec" }
+wt-core = { version = "0.2.0", path = "crates/wt-core" }
+wt-store = { version = "0.2.0", path = "crates/wt-store" }
+wt-sys = { version = "0.2.0", path = "crates/wt-sys" }
+wt-exec = { version = "0.2.0", path = "crates/wt-exec" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

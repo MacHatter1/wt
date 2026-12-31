@@ -3,6 +3,9 @@ name = "wt-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Core configuration, state types, and token budgets for wt"
 
 [dependencies]
 globset.workspace = true
