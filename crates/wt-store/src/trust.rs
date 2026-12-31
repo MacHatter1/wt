@@ -123,23 +123,26 @@ pub fn check_trust(
         .map_err(sql_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_error)?;
-    let missing: Vec<_> = required
-        .iter()
-        .copied()
-        .map(scope_name)
-        .filter(|scope| !granted.iter().any(|granted| granted == scope))
-        .map(str::to_owned)
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
+    let mut missing = Vec::new();
+    for &scope in required {
+        let name = scope_name(scope);
+        if !missing.contains(&name) && !granted.iter().any(|granted| granted == name) {
+            missing.push(name);
+        }
     }
+    let fix = match missing.as_slice() {
+        [] => return Ok(()),
+        ["secrets"] => "wt trust --secrets",
+        ["exec"] => "wt trust --exec",
+        _ => "wt trust --all",
+    };
     Err(WtError::structured(
         StructuredError::new(
             ErrorCode::UntrustedConfig,
             "effective repository configuration requires trust",
         )
-        .with_fix("wt trust")
-        .with_keys(missing),
+        .with_fix(fix)
+        .with_keys(missing.into_iter().map(str::to_owned).collect()),
     ))
 }
 
@@ -147,5 +150,18 @@ fn scope_name(scope: TrustScope) -> &'static str {
     match scope {
         TrustScope::Secrets => "secrets",
         TrustScope::Exec => "exec",
+    }
+}
+
+impl Store {
+    /// Revoke grants for the given canonical repository path (the trust ledger's repository key).
+    pub fn untrust(&self, repo_id: &str, scope: Option<TrustScope>) -> WtResult<usize> {
+        let root = Path::new(repo_id).as_os_str().as_encoded_bytes();
+        self.connection
+            .execute(
+                "DELETE FROM trust WHERE repo_root = ?1 AND (?2 IS NULL OR scope = ?2)",
+                params![root, scope.map(scope_name)],
+            )
+            .map_err(sql_error)
     }
 }

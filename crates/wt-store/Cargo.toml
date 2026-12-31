@@ -3,6 +3,9 @@ name = "wt-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "SQLite workspace store, port leases, and trust ledger for wt"
 
 [dependencies]
 fs2.workspace = true

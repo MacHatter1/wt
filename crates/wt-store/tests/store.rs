@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 
+use rusqlite::{Connection, params};
+
 use wt_core::{
-    DepsState, ErrorCode, ProvisionStatus, RecipeSummary, TrustScope, WorkspaceRecord,
-    WorkspaceStateFile,
+    DepsState, ErrorCode, HookInstallMeta, ProvisionStatus, RecipeSummary, ServiceOwnership,
+    ServiceState, TrustScope, WorkerLease, WorkspaceRecord, WorkspaceStateFile,
 };
 use wt_store::*;
 
@@ -24,6 +26,322 @@ fn workspace(root: &Path, id: &str) -> WorkspaceRecord {
         pgid: None,
         compose_project: None,
     }
+}
+
+#[test]
+fn migrates_v0_and_v1_without_losing_existing_rows() {
+    for version in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.sqlite");
+        let original = workspace(dir.path(), "original");
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     repo_id TEXT NOT NULL,
+                     request_id TEXT,
+                     path BLOB NOT NULL UNIQUE,
+                     record TEXT NOT NULL,
+                     UNIQUE (repo_id, request_id)
+                 );
+                 CREATE TABLE services (
+                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     pid INTEGER NOT NULL,
+                     pgid INTEGER NOT NULL,
+                     url TEXT,
+                     PRIMARY KEY (workspace_id, name)
+                 );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workspaces VALUES ('original', 'repo', NULL, ?1, ?2)",
+                params![
+                    original.path.as_os_str().as_encoded_bytes(),
+                    serde_json::to_string(&original).unwrap()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO services VALUES ('original', 'app', 42, 41, 'http://localhost:4200');",
+            )
+            .unwrap();
+        if version == 1 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE services ADD COLUMN started_at_us INTEGER;
+                     ALTER TABLE services ADD COLUMN healthy INTEGER NOT NULL DEFAULT 1;
+                     UPDATE services SET started_at_us = 1234, healthy = 0;
+                     ALTER TABLE workspaces ADD COLUMN effective_sparse_json TEXT;
+                     UPDATE workspaces SET effective_sparse_json = '[]';
+                     PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        // Inspect still reads the old service projection without migrating a read-only open.
+        let readonly = Store::open_existing(&db).unwrap().unwrap();
+        assert_eq!(readonly.services("original").unwrap()[0].pid, 42);
+        drop(readonly);
+
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.get_workspace("original").unwrap(), Some(original));
+        assert_eq!(
+            store.list_service_ownership("original").unwrap(),
+            vec![ServiceOwnership {
+                name: "app".into(),
+                pid: 42,
+                pgid: 41,
+                started_at_us: (version == 1).then_some(1234),
+                boot_id: None,
+                url: Some("http://localhost:4200".into()),
+                healthy: version == 0,
+            }]
+        );
+        assert_eq!(
+            store.get_workspace_sparse("original").unwrap(),
+            (version == 1).then(Vec::new)
+        );
+        assert_eq!(store.get_worker_lease("original").unwrap(), None);
+        assert_eq!(store.get_hook_install_meta("repo").unwrap(), None);
+        let version: u32 = Connection::open(&db)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        store.delete_workspace("original").unwrap();
+        assert!(store.list_service_ownership("original").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn migrated_store_opens_while_another_connection_holds_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let original = workspace(dir.path(), "original");
+    store.upsert_workspace(&original).unwrap();
+    drop(store);
+
+    let writer = Connection::open(&db).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM workspaces")
+        .unwrap();
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(reopened.get_workspace("original").unwrap(), Some(original));
+    writer.execute_batch("COMMIT").unwrap();
+    assert_eq!(reopened.get_workspace("original").unwrap(), None);
+}
+
+#[test]
+fn list_workspaces_for_repo_filters_and_orders_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let last = workspace(dir.path(), "z");
+    let first = workspace(dir.path(), "b");
+    let mut other_repo = workspace(dir.path(), "a");
+    other_repo.repo_id = "other".into();
+    for record in [&last, &first, &other_repo] {
+        store.upsert_workspace(record).unwrap();
+    }
+
+    assert_eq!(
+        store.list_workspaces_for_repo("repo").unwrap(),
+        vec![first.clone(), last.clone()]
+    );
+    assert_eq!(
+        store.list_workspaces().unwrap(),
+        vec![other_repo, first, last]
+    );
+    assert!(
+        store
+            .list_workspaces_for_repo("missing")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_sparse_preserves_order_and_distinguishes_empty_from_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let mut record = workspace(dir.path(), "workspace");
+    store.upsert_workspace(&record).unwrap();
+    assert_eq!(store.get_workspace_sparse("workspace").unwrap(), None);
+    assert_eq!(store.get_workspace_sparse("missing").unwrap(), None);
+
+    let sparse = vec![
+        "services/api".into(),
+        "docs/a b".into(),
+        "crates/café".into(),
+    ];
+    store
+        .set_workspace_sparse("workspace", Some(&sparse))
+        .unwrap();
+    record.updated_at = 1;
+    store.upsert_workspace(&record).unwrap();
+    let reopened = Store::open_existing(&db).unwrap().unwrap();
+    assert_eq!(
+        reopened.get_workspace_sparse("workspace").unwrap(),
+        Some(sparse)
+    );
+    store.set_workspace_sparse("workspace", Some(&[])).unwrap();
+    assert_eq!(
+        reopened.get_workspace_sparse("workspace").unwrap(),
+        Some(vec![])
+    );
+    store.set_workspace_sparse("workspace", None).unwrap();
+    assert_eq!(reopened.get_workspace_sparse("workspace").unwrap(), None);
+}
+
+#[test]
+fn service_ownership_persists_and_legacy_writes_clear_old_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    for id in ["one", "two"] {
+        store.upsert_workspace(&workspace(dir.path(), id)).unwrap();
+        assert!(store.list_service_ownership(id).unwrap().is_empty());
+    }
+
+    let mut worker = ServiceOwnership {
+        name: "worker".into(),
+        pid: 23,
+        pgid: 21,
+        started_at_us: Some(1000),
+        boot_id: Some("boot".into()),
+        url: Some("http://localhost:4100".into()),
+        healthy: true,
+    };
+    let web = ServiceOwnership {
+        name: "web".into(),
+        healthy: false,
+        ..worker.clone()
+    };
+    store.record_service_ownership("one", &worker).unwrap();
+    store.record_service_ownership("one", &web).unwrap();
+    store.record_service_ownership("two", &worker).unwrap();
+    let reopened = Store::open_existing(&db).unwrap().unwrap();
+    assert_eq!(
+        reopened.list_service_ownership("one").unwrap(),
+        vec![web.clone(), worker.clone()]
+    );
+
+    let legacy = ServiceState {
+        name: worker.name.clone(),
+        pid: 99,
+        pgid: 98,
+        url: None,
+        healthy: false,
+    };
+    store.put_service("one", &legacy).unwrap();
+    assert_eq!(
+        reopened.list_service_ownership("one").unwrap()[1],
+        ServiceOwnership {
+            name: legacy.name,
+            pid: legacy.pid,
+            pgid: legacy.pgid,
+            started_at_us: None,
+            boot_id: None,
+            url: None,
+            healthy: false,
+        }
+    );
+    assert_eq!(
+        reopened.list_service_ownership("two").unwrap(),
+        vec![worker.clone()]
+    );
+    worker.pid = 101;
+    worker.healthy = false;
+    store.record_service_ownership("one", &worker).unwrap();
+    assert_eq!(
+        reopened.list_service_ownership("one").unwrap(),
+        vec![web, worker.clone()]
+    );
+    store.delete_service("one", "web").unwrap();
+    assert_eq!(
+        reopened.list_service_ownership("one").unwrap(),
+        vec![worker]
+    );
+}
+
+#[test]
+fn worker_lease_crud() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let mut lease = WorkerLease {
+        workspace_id: "one".into(),
+        generation: 0,
+        pid: 23,
+        pgid: 21,
+        started_at_us: 1000,
+        boot_id: "boot-a".into(),
+    };
+    assert_eq!(store.get_worker_lease("one").unwrap(), None);
+    store.set_worker_lease(&lease).unwrap();
+    let reopened = Store::open_existing(&db).unwrap().unwrap();
+    assert_eq!(
+        reopened.get_worker_lease("one").unwrap(),
+        Some(lease.clone())
+    );
+
+    let other = WorkerLease {
+        workspace_id: "two".into(),
+        ..lease.clone()
+    };
+    store.set_worker_lease(&other).unwrap();
+    lease.generation += 1;
+    lease.pid = 41;
+    lease.pgid = 39;
+    lease.started_at_us = 2000;
+    lease.boot_id = "boot-b".into();
+    store.set_worker_lease(&lease).unwrap();
+    assert_eq!(reopened.get_worker_lease("one").unwrap(), Some(lease));
+    store.clear_worker_lease("one").unwrap();
+    store.clear_worker_lease("one").unwrap();
+    assert_eq!(reopened.get_worker_lease("one").unwrap(), None);
+    assert_eq!(reopened.get_worker_lease("two").unwrap(), Some(other));
+}
+
+#[test]
+fn hook_install_meta_crud() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let mut meta = HookInstallMeta {
+        mode: "wrapper".into(),
+        prev_local_hooks_path: Some("custom hooks".into()),
+        prev_effective_hooks_path: Some(".git/hooks".into()),
+        backup_post_checkout: Some("post-checkout.bak".into()),
+        wrapper_dir: Some("hooks".into()),
+    };
+    assert_eq!(store.get_hook_install_meta("repo").unwrap(), None);
+    store.set_hook_install_meta("repo", &meta).unwrap();
+    store.set_hook_install_meta("other-repo", &meta).unwrap();
+    let reopened = Store::open_existing(&db).unwrap().unwrap();
+    assert_eq!(
+        reopened.get_hook_install_meta("repo").unwrap(),
+        Some(meta.clone())
+    );
+
+    let original = meta.clone();
+    meta.mode = "direct".into();
+    meta.wrapper_dir = None;
+    store.set_hook_install_meta("repo", &meta).unwrap();
+    assert_eq!(reopened.get_hook_install_meta("repo").unwrap(), Some(meta));
+    store.clear_hook_install_meta("repo").unwrap();
+    store.clear_hook_install_meta("repo").unwrap();
+    assert_eq!(reopened.get_hook_install_meta("repo").unwrap(), None);
+    assert_eq!(
+        reopened.get_hook_install_meta("other-repo").unwrap(),
+        Some(original)
+    );
 }
 
 #[test]
@@ -117,7 +435,7 @@ fn trust_scopes_and_content_changes() {
         .unwrap_err()
         .to_structured();
     assert_eq!(error.code, ErrorCode::UntrustedConfig);
-    assert_eq!(error.fix.as_deref(), Some("wt trust"));
+    assert_eq!(error.fix.as_deref(), Some("wt trust --exec"));
     grant_trust(&store, root, &hash, &[TrustScope::Exec]).unwrap();
     check_trust(
         &store,
@@ -132,6 +450,64 @@ fn trust_scopes_and_content_changes() {
     grant_trust(&store, root, &changed, &[TrustScope::Exec]).unwrap();
     assert!(check_trust(&store, root, &changed, &[TrustScope::Secrets]).is_err());
     assert!(check_trust(&store, root, &hash, &[TrustScope::Exec]).is_err());
+}
+
+#[test]
+fn trust_recovery_hints_match_missing_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let secrets = TrustScope::Secrets;
+    let exec = TrustScope::Exec;
+    for (required, fix, keys) in [
+        (
+            vec![secrets, secrets],
+            "wt trust --secrets",
+            vec!["secrets"],
+        ),
+        (vec![exec], "wt trust --exec", vec!["exec"]),
+        (
+            vec![exec, secrets],
+            "wt trust --all",
+            vec!["exec", "secrets"],
+        ),
+    ] {
+        let error = check_trust(&store, root, "hash", &required)
+            .unwrap_err()
+            .to_structured();
+        assert_eq!(error.code, ErrorCode::UntrustedConfig);
+        assert_eq!(error.fix.as_deref(), Some(fix));
+        assert_eq!(error.keys, keys);
+    }
+    grant_trust(&store, root, "hash", &[exec]).unwrap();
+    let error = check_trust(&store, root, "hash", &[exec, secrets])
+        .unwrap_err()
+        .to_structured();
+    assert_eq!(error.fix.as_deref(), Some("wt trust --secrets"));
+}
+
+#[test]
+fn untrust_revokes_one_scope_or_all_for_only_that_repo() {
+    let repo = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let repo_id = root.to_str().unwrap();
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let secrets = TrustScope::Secrets;
+    let exec = TrustScope::Exec;
+    trust::grant_scope(&store, &root, "secret-hash", secrets).unwrap();
+    trust::grant_scope(&store, &root, "exec-hash", exec).unwrap();
+    grant_trust(&store, other.path(), "other-hash", &[secrets, exec]).unwrap();
+    assert_eq!(store.untrust(repo_id, Some(secrets)).unwrap(), 1);
+    assert_eq!(store.untrust(repo_id, Some(secrets)).unwrap(), 0);
+    assert!(check_trust(&store, &root, "secret-hash", &[secrets]).is_err());
+    check_trust(&store, &root, "exec-hash", &[exec]).unwrap();
+    trust::grant_scope(&store, &root, "secret-hash", secrets).unwrap();
+    assert_eq!(store.untrust(repo_id, None).unwrap(), 2);
+    assert_eq!(store.untrust(repo_id, None).unwrap(), 0);
+    assert!(check_trust(&store, &root, "exec-hash", &[exec]).is_err());
+    assert!(check_trust(&store, &root, "secret-hash", &[secrets]).is_err());
+    check_trust(&store, other.path(), "other-hash", &[secrets, exec]).unwrap();
 }
 
 #[cfg(unix)]
