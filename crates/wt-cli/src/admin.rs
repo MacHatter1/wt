@@ -542,18 +542,7 @@ fn uninstall_hook(repo: &Repo, meta: &HookInstallMeta) -> WtResult<()> {
             fs::remove_file(path)?;
         }
     }
-    let current_local = git_command(&repo.root)
-        .args(["config", "--local", "--get", "core.hooksPath"])
-        .output()?;
-    let current_local = current_local
-        .status
-        .success()
-        .then(|| {
-            String::from_utf8_lossy(&current_local.stdout)
-                .trim()
-                .to_owned()
-        })
-        .filter(|value| !value.is_empty());
+    let current_local = configured_hooks_path(repo, "--local")?;
     let expected_local = meta
         .wrapper_dir
         .as_ref()
@@ -570,11 +559,7 @@ fn uninstall_hook(repo: &Repo, meta: &HookInstallMeta) -> WtResult<()> {
                 }
             })
         });
-    let hooks_path_still_managed = match (&current_local, &expected_local) {
-        (Some(current), Some(expected)) => current == expected,
-        (None, None) => true,
-        _ => false,
-    };
+    let hooks_path_still_managed = current_local == expected_local;
     if hooks_path_still_managed {
         if let Some(path) = &meta.prev_local_hooks_path {
             set_hooks_dir(repo, Path::new(path))?;
@@ -977,11 +962,9 @@ fn disposable(name: &str) -> bool {
     name == ".env.wt"
         || name.starts_with(".wt/")
         || name.rsplit('/').next() == Some(".DS_Store")
-        || matches!(name, "node_modules" | ".venv" | "target")
         || name.starts_with("node_modules/")
         || name.starts_with(".venv/")
         || name.starts_with("target/")
-        || name.ends_with("/node_modules")
         || name.ends_with("/node_modules/")
 }
 

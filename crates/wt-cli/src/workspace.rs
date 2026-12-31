@@ -1371,17 +1371,25 @@ pub fn run(args: &Run) -> WtResult<Value> {
             }
             (None, _) => String::new(),
         };
+        let mut trusted_exports = port_export;
+        if recipe.config.cache.sccache
+            && let Ok(cache_env) =
+                wt_sys::prepare_build_cache_env(&repo.id(), &recipe.config.cache, None)
+            && let Some(wrapper) = cache_env.get("RUSTC_WRAPPER")
+        {
+            trusted_exports.push_str(&format!("export RUSTC_WRAPPER={}; ", shell_quote(wrapper)));
+        }
         recipe.check_scope(&repo, TrustScope::Exec)?;
         let redactions = recipe.redactions(&record.path)?;
         let (service, identity) = wt_exec::start_service_with_redactions(
             ServiceStartOptions {
                 cwd: record.path.clone(),
                 name: name.clone(),
-                cmd: format!("{port_export}{}", config.cmd),
+                cmd: format!("{trusted_exports}{}", config.cmd),
                 health: config
                     .health
                     .as_ref()
-                    .map(|health| format!("{port_export}{health}")),
+                    .map(|health| format!("{trusted_exports}{health}")),
                 ready_timeout: Duration::from_secs(config.ready_timeout_secs.unwrap_or(30)),
                 url: state.urls.get(name).cloned(),
             },
@@ -1427,6 +1435,14 @@ pub fn run(args: &Run) -> WtResult<Value> {
             )
         })?;
         cmd = format!("cd {} && {cmd}", shell_quote(cwd));
+    }
+    if recipe.config.cache.sccache
+        && recipe.check_scope(&repo, TrustScope::Exec).is_ok()
+        && let Ok(cache_env) =
+            wt_sys::prepare_build_cache_env(&repo.id(), &recipe.config.cache, None)
+        && let Some(wrapper) = cache_env.get("RUSTC_WRAPPER")
+    {
+        cmd = format!("export RUSTC_WRAPPER={}; {cmd}", shell_quote(wrapper));
     }
     let run_id = nonce();
     let redactions = recipe.redactions(&record.path)?;

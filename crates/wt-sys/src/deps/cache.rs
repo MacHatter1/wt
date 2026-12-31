@@ -202,6 +202,9 @@ pub(super) fn populate(
     workspace: &Path,
     pre_existing: &[PathBuf],
 ) -> WtResult<bool> {
+    if !pre_existing.is_empty() {
+        return Ok(false);
+    }
     let entry = root.join(key);
     if entry.is_dir() {
         return Ok(false);
@@ -215,7 +218,6 @@ pub(super) fn populate(
         MAX_DISCOVERY_DEPTH,
         &mut paths,
     )?;
-    paths.retain(|path| !pre_existing.iter().any(|existing| existing == path));
     if paths.is_empty() {
         return Ok(false);
     }
