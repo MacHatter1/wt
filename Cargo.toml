@@ -14,7 +14,6 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.85"
 repository = "https://github.com/MacHatter1/wt"
-homepage = "https://github.com/MacHatter1/wt"
 keywords = ["git", "worktree", "macos", "apfs", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
 

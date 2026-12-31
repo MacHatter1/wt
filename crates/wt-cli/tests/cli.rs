@@ -1039,7 +1039,13 @@ fn hook_deadline_includes_slow_git_discovery() {
     assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
     let invocations = fs::read_to_string(trace).unwrap();
     assert!(!invocations.contains("--git-dir"), "{invocations}");
-    assert_eq!(invocations.lines().count(), 1, "{invocations}");
+    assert!(!invocations.contains("--git-common-dir"), "{invocations}");
+    let lines: Vec<&str> = invocations.lines().collect();
+    assert!((1..=2).contains(&lines.len()), "{invocations}");
+    assert!(
+        lines.iter().all(|line| line.contains("--show-toplevel")),
+        "{invocations}"
+    );
 }
 
 #[test]
