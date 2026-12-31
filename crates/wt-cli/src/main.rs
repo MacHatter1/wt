@@ -93,6 +93,11 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Show the disk space each worktree really uses and what removing it would free.
+    Disk {
+        #[arg(long)]
+        json: bool,
+    },
     /// Check Git, filesystem, and workspace integration settings.
     Doctor {
         #[arg(long)]
@@ -368,6 +373,16 @@ fn execute(action: Action) -> (WtResult<Value>, bool, i32) {
             (admin::deinit(hooks || all, agents || all), json)
         }
         Action::Gc { apply, json } => (admin::gc(apply), json),
+        Action::Disk { json } => (
+            admin::disk().map(|report| {
+                if json {
+                    admin::disk_json(&report)
+                } else {
+                    admin::disk_human(&report)
+                }
+            }),
+            json,
+        ),
         Action::Doctor {
             agents,
             probe,

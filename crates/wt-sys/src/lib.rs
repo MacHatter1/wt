@@ -1,5 +1,6 @@
 pub mod apfs;
 pub mod deps;
+pub mod disk;
 pub mod docker;
 pub mod git;
 
@@ -13,6 +14,7 @@ pub use deps::{
     dependency_targets_with_adapters, detect_package_manager, detect_repo_recipe,
     prepare_build_cache_env, provision_deps, provision_deps_with_outcome, prune_dep_cache,
 };
+pub use disk::{DiskEntry, DiskReport, analyze_disk_usage};
 pub use docker::{
     compose_down, compose_project_name, resolve_compose_project, write_compose_override,
 };
