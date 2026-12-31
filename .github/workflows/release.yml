@@ -33,7 +33,17 @@ jobs:
           cp "target/${{ matrix.target }}/release/wt" dist/stage/wt
           cp LICENSE README.md dist/stage/
           tar -czf "dist/${ARCHIVE}" -C dist/stage .
-          shasum -a 256 "dist/${ARCHIVE}" > "dist/${ARCHIVE}.sha256"
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+      - name: Smoke test native release archive
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          archive="${PWD}/dist/wt-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          tar -xzf "$archive" -C "$tmp_dir"
+          cd "$tmp_dir"
+          ./wt --version
+          ./wt --help
       - uses: actions/upload-artifact@v4
         with:
           name: wt-${{ matrix.target }}
@@ -50,7 +60,8 @@ jobs:
       - name: Combine checksums
         run: |
           cd artifacts
-          cat *.sha256 > checksums.txt
+          cat ./*.sha256 > checksums.txt
+          shasum -a 256 -c checksums.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

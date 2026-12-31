@@ -12,14 +12,14 @@ WT_BIN=/absolute/path/to/wt bench/run_bench.sh --quick
 BENCH_PACKAGES=64 BENCH_MIB_PER_PACKAGE=4 bench/run_bench.sh
 ```
 
-By default the harness builds `cargo build --release -p wt-cli`. Quick mode
+By default the harness builds `cargo build --release --locked -p wt-cli`. Quick mode
 uses four 1 MiB packages and 30 test lines. The full run uses 192 packages of
 8 MiB each (1.5 GiB of payload) and 300 lines. Allow room for multiple copies.
 The repository includes an npm lockfile, an ignored synthetic `.env.local`,
-and generated package data. A local npm stand-in supplies the package tree for
-`npm ci` without network access. The benchmark requires a CLI that implements
-`init`, `trust --exec`, `open --json`, `inspect --json`, and
-`run --json -- <command>`.
+and generated package data. Local npm and Node stand-ins supply the package
+tree and a fixed runtime ABI without network access. The benchmark requires a
+CLI that implements `init`, `trust --exec`, `open --json`, `inspect --json`,
+and `run --json -- <command>`.
 
 ## Reading the results
 
@@ -29,8 +29,8 @@ and generated package data. A local npm stand-in supplies the package tree for
   the same lockfile and must report `cloned`. Fixture generation and CLI
   compilation are outside the measured interval. Cold refers to wt's
   dependency cache. The OS page cache is left in its normal state.
-- **Inspect.** A single CWD-resolved sample on the warm workspace must finish
-  strictly below 15 ms. An equal or slower measurement fails the script.
+- **Inspect.** The median of five CWD-resolved samples on the warm workspace
+  must be strictly below 15 ms. An equal or slower median fails the script.
   Repeat the run to assess variance from process startup and system load.
 - **Passing and failing tests.** The same shell script emits ANSI color,
   carriage-return progress, passing lines, and an assertion in failure mode.

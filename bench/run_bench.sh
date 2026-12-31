@@ -18,7 +18,7 @@ if [[ -n "${WT_BIN:-}" ]]; then
     wt=$(command -v -- "$WT_BIN")
 else
     cd "$root"
-    cargo build --release -p wt-cli
+    cargo build --release --locked -p wt-cli
     wt=${CARGO_TARGET_DIR:-target}/release/wt
 fi
 wt=$(cd "$(dirname "$wt")" && pwd -P)/$(basename "$wt")
@@ -33,6 +33,7 @@ python3 - "$tmp" "$wt" "$quick" <<'PY'
 import json
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import time
@@ -137,6 +138,17 @@ case "$*" in
 esac
 """)
     npm.chmod(0o755)
+    node = shim / "node"
+    node.write_text("""#!/bin/sh
+set -eu
+if [ "$#" -eq 2 ] && [ "$1" = -p ] && [ "$2" = "process.versions.node + ':' + process.versions.modules" ]; then
+    echo 20.0.0:115
+else
+    echo "Unexpected fixture node invocation: $*" >&2
+    exit 2
+fi
+""")
+    node.chmod(0o755)
     for index in range(packages):
         package = repo / "node_modules" / f"pkg-{index:04d}"
         package.mkdir(parents=True)
@@ -189,11 +201,16 @@ esac
     print(f"dependency inodes cold/warm: {cold_file.st_ino}/{warm_file.st_ino}; "
           f"warm du -sh: {du.stdout.split()[0].decode()}")
 
-    inspect_ms, inspection = run("wt inspect", warm, wt, "inspect", "--json")
-    inspected = payload("wt inspect", inspection)
-    if inspected.get("ready") is not True or Path(inspected["cwd"]).resolve() != warm:
-        raise ValueError(f"wt inspect did not resolve the ready warm workspace: {inspected}")
-    print(f"wt inspect: {inspect_ms:.2f} ms (< 15 ms: {'PASS' if inspect_ms < 15 else 'FAIL'})")
+    inspect_samples = []
+    for _ in range(5):
+        ms, inspection = run("wt inspect", warm, wt, "inspect", "--json")
+        inspected = payload("wt inspect", inspection)
+        if inspected.get("ready") is not True or Path(inspected["cwd"]).resolve() != warm:
+            raise ValueError(f"wt inspect did not resolve the ready warm workspace: {inspected}")
+        inspect_samples.append(ms)
+    inspect_ms = median(inspect_samples)
+    print(f"wt inspect median (5 runs): {inspect_ms:.2f} ms "
+          f"(< 15 ms: {'PASS' if inspect_ms < 15 else 'FAIL'})")
 
     for mode, expected in (("pass", 0), ("fail", 1)):
         raw_ms, raw_test = run(f"raw test {mode}", raw, "sh", "./test.sh", mode, allowed=(expected,))

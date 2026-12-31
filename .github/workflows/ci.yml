@@ -25,3 +25,13 @@ jobs:
         run: cargo check --workspace --all-targets --locked --target x86_64-apple-darwin
       - name: Run quick APFS benchmark smoke test
         run: bench/run_bench.sh --quick
+
+  msrv:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+      - name: Check Rust 1.88 compatibility
+        run: cargo check --workspace --all-targets --locked
