@@ -24,7 +24,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked -p wt-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p wt-engine --target ${{ matrix.target }}
       - name: Package archive
         run: |
           TAG="${GITHUB_REF_NAME}"

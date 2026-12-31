@@ -1,11 +1,14 @@
 [package]
-name = "wt-store"
+name = "wt-engine-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "SQLite workspace store, port leases, and trust ledger for wt"
+
+[lib]
+name = "wt_store"
 
 [dependencies]
 fs2.workspace = true

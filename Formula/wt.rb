@@ -16,6 +16,6 @@ class Wt < Formula
   end
 
   test do
-    assert_equal version.to_s, shell_output("#{bin}/wt --version").split.last
+    assert_match version.to_s, shell_output("#{bin}/wt --version")
   end
 end

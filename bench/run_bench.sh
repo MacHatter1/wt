@@ -18,7 +18,7 @@ if [[ -n "${WT_BIN:-}" ]]; then
     wt=$(command -v -- "$WT_BIN")
 else
     cd "$root"
-    cargo build --release --locked -p wt-cli
+    cargo build --release --locked -p wt-engine
     wt=${CARGO_TARGET_DIR:-target}/release/wt
 fi
 wt=$(cd "$(dirname "$wt")" && pwd -P)/$(basename "$wt")

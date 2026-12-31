@@ -32,10 +32,10 @@ tempfile = "3"
 thiserror = "2"
 toml = "0.8"
 
-wt-core = { version = "0.2.0", path = "crates/wt-core" }
-wt-store = { version = "0.2.0", path = "crates/wt-store" }
-wt-sys = { version = "0.2.0", path = "crates/wt-sys" }
-wt-exec = { version = "0.2.0", path = "crates/wt-exec" }
+wt-core = { package = "wt-engine-core", version = "0.2.0", path = "crates/wt-core" }
+wt-store = { package = "wt-engine-store", version = "0.2.0", path = "crates/wt-store" }
+wt-sys = { package = "wt-engine-sys", version = "0.2.0", path = "crates/wt-sys" }
+wt-exec = { package = "wt-engine-exec", version = "0.2.0", path = "crates/wt-exec" }
 
 [profile.release]
 lto = "thin"

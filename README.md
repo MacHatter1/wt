@@ -26,10 +26,16 @@ Use macOS with Git 2.48 or later. APFS is required for copy-on-write cloning.
   From a checkout, Homebrew versions that accept formula paths can use
   `brew install --build-from-source ./Formula/wt.rb`.
 
-- **Cargo.** Build with Rust 1.88 or later.
+- **Cargo (crates.io).** Install the `wt` binary with Rust 1.88 or later.
 
   ```sh
-  cargo install --git https://github.com/MacHatter1/wt --locked wt-cli
+  cargo install wt-engine
+  ```
+
+  Or install directly from Git:
+
+  ```sh
+  cargo install --git https://github.com/MacHatter1/wt --locked wt-engine
   ```
 
 ## Quickstart

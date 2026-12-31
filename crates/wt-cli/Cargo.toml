@@ -1,5 +1,5 @@
 [package]
-name = "wt-cli"
+name = "wt-engine"
 description = "Git worktree workspace management and MCP tools for macOS"
 readme = "../../README.md"
 version.workspace = true

@@ -819,7 +819,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wt-cli"
+name = "wt-engine"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -827,14 +827,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "wt-core",
- "wt-exec",
- "wt-store",
- "wt-sys",
+ "wt-engine-core",
+ "wt-engine-exec",
+ "wt-engine-store",
+ "wt-engine-sys",
 ]
 
 [[package]]
-name = "wt-core"
+name = "wt-engine-core"
 version = "0.2.0"
 dependencies = [
  "globset",
@@ -847,7 +847,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wt-exec"
+name = "wt-engine-exec"
 version = "0.2.0"
 dependencies = [
  "fs2",
@@ -857,11 +857,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "wt-core",
+ "wt-engine-core",
 ]
 
 [[package]]
-name = "wt-store"
+name = "wt-engine-store"
 version = "0.2.0"
 dependencies = [
  "fs2",
@@ -870,11 +870,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "wt-core",
+ "wt-engine-core",
 ]
 
 [[package]]
-name = "wt-sys"
+name = "wt-engine-sys"
 version = "0.2.0"
 dependencies = [
  "globset",
@@ -883,7 +883,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "wt-core",
+ "wt-engine-core",
 ]
 
 [[package]]
