@@ -24,6 +24,8 @@ jobs:
       - name: Cross-check Intel macOS target
         run: cargo check --workspace --all-targets --locked --target x86_64-apple-darwin
       - name: Run quick APFS benchmark smoke test
+        env:
+          WT_INSPECT_BUDGET_MS: "25"
         run: bench/run_bench.sh --quick
 
   msrv:

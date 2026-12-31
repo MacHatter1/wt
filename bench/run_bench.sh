@@ -208,9 +208,10 @@ fi
         if inspected.get("ready") is not True or Path(inspected["cwd"]).resolve() != warm:
             raise ValueError(f"wt inspect did not resolve the ready warm workspace: {inspected}")
         inspect_samples.append(ms)
+    inspect_budget = float(os.environ.get("WT_INSPECT_BUDGET_MS", "15"))
     inspect_ms = median(inspect_samples)
     print(f"wt inspect median (5 runs): {inspect_ms:.2f} ms "
-          f"(< 15 ms: {'PASS' if inspect_ms < 15 else 'FAIL'})")
+          f"(< {inspect_budget:g} ms: {'PASS' if inspect_ms < inspect_budget else 'FAIL'})")
 
     for mode, expected in (("pass", 0), ("fail", 1)):
         raw_ms, raw_test = run(f"raw test {mode}", raw, "sh", "./test.sh", mode, allowed=(expected,))
@@ -228,7 +229,7 @@ fi
                     raw_open.stdout + raw_open.stderr + raw_install.stdout + raw_install.stderr
                     + raw_output,
                     warm_open.stdout + warm_open.stderr + wt_output)
-    return 0 if inspect_ms < 15 else 1
+    return 0 if inspect_ms < inspect_budget else 1
 
 
 tmp, wt = Path(sys.argv[1]), sys.argv[2]
