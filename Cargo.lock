@@ -837,10 +837,8 @@ dependencies = [
 name = "wt-engine-core"
 version = "0.2.0"
 dependencies = [
- "globset",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "toml",

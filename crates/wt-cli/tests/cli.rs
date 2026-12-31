@@ -1437,6 +1437,7 @@ fn subdir_parent_lifecycle_script_and_late_added_git_hook_are_enforced() {
         &fixture.repo,
         &["worktree", "add", "--detach", ws.to_str().unwrap()],
     ));
+    let _ = wt(&ws, &["adopt", "--wait"]);
     fs::write(ws.join("scripts/setup.js"), "console.log('v2');\n").unwrap();
     let blocked = wt(&ws, &["adopt", "--json"]);
     assert!(!blocked.status.success(), "{blocked:?}");
