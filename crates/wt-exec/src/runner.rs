@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -8,61 +8,79 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use regex::bytes::Regex;
 use wt_core::{ErrorCode, WtResult};
 
 use crate::log::{create_regular_log_no_follow, open_read_no_follow};
-use crate::{error, reduce_output, strip_ansi_and_progress, validate_component};
+use crate::redact::{CHUNK_SIZE, Redactor};
+use crate::reduce::reduce_segments;
+use crate::{error, validate_component};
 
-const CAPTURE_LIMIT: usize = 256 * 1024;
-const REDACTED: &[u8] = b"[REDACTED]";
+const HEAD_LIMIT: usize = 64 * 1024;
+const TAIL_LIMIT: usize = 192 * 1024;
 
-struct Capture {
-    log: BufWriter<File>,
-    pattern: Option<Regex>,
-    overlap: usize,
-    pending: Vec<u8>,
-    preview: Vec<u8>,
-    truncated: bool,
+#[derive(Default)]
+struct Preview {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted_lines: usize,
+    omitted: bool,
 }
 
-impl Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.log.write_all(bytes)?;
-        let retained = bytes.len().min(CAPTURE_LIMIT - self.preview.len());
-        self.preview.extend_from_slice(&bytes[..retained]);
-        self.truncated |= retained < bytes.len();
-        Ok(())
+impl Preview {
+    fn push(&mut self, bytes: &[u8]) {
+        let (head, rest) = bytes.split_at(bytes.len().min(HEAD_LIMIT - self.head.len()));
+        self.head.extend_from_slice(head);
+
+        let overflow = (self.tail.len() + rest.len()).saturating_sub(TAIL_LIMIT);
+        let from_tail = overflow.min(self.tail.len());
+        let from_rest = overflow - from_tail;
+        for byte in self
+            .tail
+            .drain(..from_tail)
+            .chain(rest[..from_rest].iter().copied())
+        {
+            self.omitted = true;
+            self.omitted_lines += usize::from(byte == b'\n');
+        }
+        self.tail.extend(&rest[from_rest..]);
     }
 
-    fn push(&mut self, bytes: &[u8], eof: bool) -> io::Result<()> {
-        if self.pattern.is_none() {
-            return self.write(bytes);
+    fn reduce(
+        mut self,
+        redactor: &Redactor,
+        cmd: &str,
+        exit_code: i32,
+        ms: u64,
+        relative_log: PathBuf,
+    ) -> wt_core::RunOutput {
+        if !self.omitted {
+            self.head.extend(self.tail);
+            return reduce_segments(
+                cmd,
+                exit_code,
+                &[(&String::from_utf8_lossy(&self.head), 0)],
+                None,
+                ms,
+                relative_log,
+                Some(redactor),
+            );
         }
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.extend_from_slice(bytes);
-        let safe_end = if eof {
-            pending.len()
-        } else {
-            pending.len().saturating_sub(self.overlap)
-        };
-        let pattern = self.pattern.clone();
-        let mut written = 0;
-        for matched in pattern
-            .iter()
-            .flat_map(|pattern| pattern.find_iter(&pending))
-            .take_while(|m| m.start() < safe_end)
-        {
-            self.write(&pending[written..matched.start()])?;
-            self.write(REDACTED)?;
-            written = matched.end();
-        }
-        let consumed = safe_end.max(written);
-        self.write(&pending[written..consumed])?;
-        pending.copy_within(consumed.., 0);
-        pending.truncate(pending.len() - consumed);
-        self.pending = pending;
-        Ok(())
+
+        let first_omitted_line = self.head.iter().filter(|&&byte| byte == b'\n').count();
+        let tail_line = first_omitted_line + self.omitted_lines;
+        let tail = self.tail.make_contiguous();
+        reduce_segments(
+            cmd,
+            exit_code,
+            &[
+                (&String::from_utf8_lossy(&self.head), 0),
+                (&String::from_utf8_lossy(tail), tail_line),
+            ],
+            Some(first_omitted_line),
+            ms,
+            relative_log,
+            Some(redactor),
+        )
     }
 }
 
@@ -78,9 +96,28 @@ pub struct LogPage {
     pub lines: Vec<String>,
     pub next_cursor: Option<usize>,
     pub eof: bool,
+    /// Exact at EOF, otherwise the number of lines observed through the lookahead line.
     pub total_lines: usize,
     pub truncated: bool,
 }
+
+const EXECUTION_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "SHELL",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_SSH_COMMAND",
+];
 
 pub fn load_env_file(path: &Path) -> WtResult<BTreeMap<String, String>> {
     let raw = match fs::read_to_string(path) {
@@ -126,6 +163,13 @@ pub fn load_env_file(path: &Path) -> WtResult<BTreeMap<String, String>> {
                 .find(|((_, previous), (_, ch))| previous.is_whitespace() && *ch == '#')
                 .map_or(value, |(_, (index, _))| value[..index].trim_end()),
         };
+        if path.file_name().is_some_and(|name| name == ".env.wt")
+            && EXECUTION_ENV_KEYS
+                .iter()
+                .any(|blocked| key.eq_ignore_ascii_case(blocked))
+        {
+            continue;
+        }
         env.insert(key.to_owned(), value.to_owned());
     }
     Ok(env)
@@ -146,37 +190,13 @@ pub fn run_in_workspace_with_redactions(
     }
     let env = load_env_file(&opts.cwd.join(".env.wt"))?;
     let relative_log = PathBuf::from(".wt/logs").join(format!("{}.log", opts.run_id));
-    let log = create_regular_log_no_follow(&opts.cwd, &relative_log)?;
-    let mut secrets: Vec<_> = env
-        .values()
-        .filter(|value| value.chars().take(4).count() == 4)
-        .chain(extra_redactions.iter().filter(|value| !value.is_empty()))
-        .collect();
-    secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-    secrets.dedup();
-    let overlap = secrets.first().map_or(0, |value| value.len() - 1);
-    let pattern = secrets
-        .into_iter()
-        .map(|value| regex::escape(value))
-        .collect::<Vec<_>>()
-        .join("|");
-    let pattern = if pattern.is_empty() {
-        None
-    } else {
-        Some(Regex::new(&pattern).map_err(|err| {
-            error(
-                ErrorCode::Internal,
-                format!("redaction pattern compile failed: {err}"),
-            )
-        })?)
-    };
-    let mut capture = Capture {
-        log: BufWriter::new(log),
-        pattern,
-        overlap,
-        pending: Vec::new(),
-        preview: Vec::new(),
-        truncated: false,
+    let mut redactor = Redactor::new(&env, extra_redactions, 4);
+    let mut log = BufWriter::new(create_regular_log_no_follow(&opts.cwd, &relative_log)?);
+    let mut preview = Preview::default();
+    let mut capture = |bytes: &[u8]| {
+        log.write_all(bytes)?;
+        preview.push(bytes);
+        Ok(())
     };
     let start = Instant::now();
     let (mut reader, writer) = UnixStream::pair()?;
@@ -191,7 +211,7 @@ pub fn run_in_workspace_with_redactions(
         .stdout(stdout)
         .stderr(stderr)
         .spawn()?;
-    let mut buf = [0; 8192];
+    let mut buf = [0; CHUNK_SIZE];
     let status = loop {
         if let Some(status) = child.try_wait()? {
             // Read bytes already queued at exit without waiting for descendants
@@ -206,14 +226,14 @@ pub fn run_in_workspace_with_redactions(
                 if n == 0 {
                     break;
                 }
-                capture.push(&buf[..n], false)?;
+                redactor.push(&buf[..n], false, &mut capture)?;
             }
             break status;
         }
         match reader.read(&mut buf) {
             Ok(0) => break child.wait()?,
             Ok(n) => {
-                capture.push(&buf[..n], false)?;
+                redactor.push(&buf[..n], false, &mut capture)?;
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1));
@@ -223,50 +243,34 @@ pub fn run_in_workspace_with_redactions(
         }
     };
     let ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-    capture.push(&[], true)?;
-    capture.log.flush()?;
-    let (preview, truncated, pattern) = (
-        capture.preview.as_slice(),
-        capture.truncated,
-        capture.pattern.as_ref(),
-    );
-    let mut preview = preview;
-    if truncated {
-        preview = preview
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(&[], |end| &preview[..=end]);
-    }
-    let clean = strip_ansi_and_progress(&String::from_utf8_lossy(preview));
-    let clean = pattern.map_or(std::borrow::Cow::Borrowed(clean.as_bytes()), |pattern| {
-        pattern.replace_all(clean.as_bytes(), REDACTED)
-    });
-    let mut output = reduce_output(
+    redactor.push(&[], true, &mut capture)?;
+    log.flush()?;
+    Ok(preview.reduce(
+        &redactor,
         &opts.cmd,
         status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-        &String::from_utf8_lossy(&clean),
         ms,
         relative_log,
-    );
-    if truncated {
-        output.truncated = true;
-        if !output.ok && output.cursor.is_none() {
-            output.cursor = Some(preview.iter().filter(|&&byte| byte == b'\n').count());
-        }
-    }
-    Ok(output)
+    ))
 }
 
 /// Reads a zero-based raw line cursor. A zero-sized page leaves the cursor unchanged.
 pub fn read_log_page(log_path: &Path, cursor: usize, max_lines: usize) -> WtResult<LogPage> {
+    read_page(
+        BufReader::new(open_read_no_follow(log_path)?),
+        cursor,
+        max_lines,
+    )
+}
+
+fn read_page(mut reader: impl BufRead, cursor: usize, max_lines: usize) -> WtResult<LogPage> {
     let mut lines = Vec::new();
     const MAX_LINE_CHARS: usize = 512;
     const MARKER: &str = "... [truncated]";
     let mut total_lines = 0;
     let mut truncated = false;
-    let mut reader = BufReader::new(open_read_no_follow(log_path)?);
     const PREFIX_BYTES: usize = (MAX_LINE_CHARS + 1) * 4 + 1;
     let mut prefix = Vec::with_capacity(PREFIX_BYTES);
     let mut partial_line = false;
@@ -304,7 +308,7 @@ pub fn read_log_page(log_path: &Path, cursor: usize, max_lines: usize) -> WtResu
             total_lines += 1;
             partial_line = false;
         }
-        if end {
+        if end || total_lines > cursor.saturating_add(max_lines) {
             break;
         }
     }
@@ -317,4 +321,51 @@ pub fn read_log_page(log_path: &Path, cursor: usize, max_lines: usize) -> WtResu
         total_lines,
         truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_page_stops_after_lookahead_without_reading_to_eof() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read past page lookahead"))
+            }
+        }
+
+        for (offset, limit, input) in [
+            (0, 0, "next\n"),
+            (0, 1, "first\nnext\n"),
+            (2, 1, "skip\nskip\nfirst\nnext\n"),
+        ] {
+            let page = read_page(
+                BufReader::new(input.as_bytes().chain(Unreadable)),
+                offset,
+                limit,
+            )
+            .unwrap();
+            assert!(!page.eof);
+            assert_eq!(page.next_cursor, Some(offset + limit));
+            assert_eq!(page.total_lines, offset + limit + 1);
+            assert_eq!(page.lines.len(), limit);
+        }
+    }
+
+    #[test]
+    fn capture_truncates_only_above_exact_capacity() {
+        let mut preview = Preview::default();
+        preview.push(&[]);
+        assert!(!preview.omitted);
+        preview.push(&vec![b'x'; HEAD_LIMIT + TAIL_LIMIT]);
+        assert!(!preview.omitted);
+        assert_eq!(preview.head.len(), HEAD_LIMIT);
+        assert_eq!(preview.tail.len(), TAIL_LIMIT);
+        preview.push(b"!");
+        assert!(preview.omitted);
+        assert_eq!(preview.tail.len(), TAIL_LIMIT);
+        assert_eq!(preview.tail.back(), Some(&b'!'));
+    }
 }

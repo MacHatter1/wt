@@ -3,6 +3,9 @@ name = "wt-exec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Command execution, secret redaction, output reduction, and service supervision for wt"
 
 [dependencies]
 fs2.workspace = true

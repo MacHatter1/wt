@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use wt_core::{ErrorCode, MAX_RUN_FAIL_TOKENS, MAX_RUN_PASS_TOKENS, assert_within_token_budget};
 use wt_exec::{
     ProvisionLock, ReducerKind, RunOptions, ServiceStartOptions, compute_fingerprint,
-    detect_reducer, is_process_alive, load_env_file, process_pgid, read_log_page, reduce_output,
-    run_in_workspace, run_in_workspace_with_redactions, spawn_detached_worker, start_service,
-    stop_owned_service, stop_process_group, strip_ansi_and_progress,
+    current_boot_id, detect_reducer, is_process_alive, load_env_file, process_pgid,
+    process_start_time_us, read_log_page, reduce_output, run_in_workspace,
+    run_in_workspace_with_redactions, spawn_detached_worker, start_service,
+    start_service_with_redactions, stop_owned_service, stop_process_group, stop_verified_service,
+    strip_ansi_and_progress, verify_process_identity,
 };
 
 #[test]
@@ -479,4 +481,366 @@ FAIL\tgithub.com/org/api/auth\t0.211s
     );
     assert!(ba.errors.iter().any(|line| line.contains("server.go:42:9")));
     assert_ne!(ba.fingerprint, bb.fingerprint);
+}
+
+#[test]
+fn workspace_env_omits_execution_control_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = concat!(
+        "export PATH=/invalid-search-path\n",
+        "pAtH=/invalid-search-path\n",
+        "DYLD_INSERT_LIBRARIES=/absent-library.dylib\n",
+        "dyld_library_path=/invalid\n",
+        "Dyld_Framework_Path=/invalid\n",
+        "DYLD_FALLBACK_LIBRARY_PATH=/invalid\n",
+        "ld_preload=/invalid\nLD_LIBRARY_PATH=/invalid\n",
+        "IFS=x\nENV=/invalid\nBASH_ENV=/invalid\nZDOTDIR=/invalid\nSHELL=/invalid\n",
+        "GIT_EXEC_PATH=/invalid\nGIT_TEMPLATE_DIR=/invalid\nGIT_SSH_COMMAND=/invalid\n",
+        "APP_TOKEN=fixture-secret\n",
+    );
+    let path = dir.path().join(".env.wt");
+    fs::write(&path, contents).unwrap();
+    let loaded = load_env_file(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded["APP_TOKEN"], "fixture-secret");
+
+    let output = run_in_workspace(RunOptions {
+        cwd: dir.path().into(),
+        cmd: r#"test "$APP_TOKEN" = fixture-secret && test "$PATH" != /invalid-search-path"#.into(),
+        run_id: "filtered".into(),
+    })
+    .unwrap();
+    assert!(output.ok);
+
+    // The CLI also uses this parser to collect redaction values from cloned env files.
+    let cloned = dir.path().join(".env.local");
+    fs::write(&cloned, contents).unwrap();
+    assert_eq!(
+        load_env_file(&cloned).unwrap()["PATH"],
+        "/invalid-search-path"
+    );
+}
+
+#[test]
+fn verified_detached_service_redacts_logs_and_rejects_stale_identity() {
+    const CHILD_DIR: &str = "WT_EXEC_TEST_VERIFIED_SERVICE_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let cwd = PathBuf::from(dir);
+        let (state, identity) = start_service_with_redactions(
+            ServiceStartOptions {
+                cwd: cwd.clone(),
+                name: "verified".into(),
+                cmd: concat!(
+                    "test \"$PATH\" != /invalid-search-path || exit 2; ",
+                    "trap 'printf term > signaled' TERM; ",
+                    "printf 'ready\\n'; ",
+                    "i=0; while [ \"$i\" -lt 400 ]; do ",
+                    "if [ -f emit ]; then ",
+                    ". ./.env.local; printf '%s\n' \"$LOCAL_SECRET\"; ",
+                    "printf '%s %s\n' \"$SERVICE_SECRET\" \"$SHORT_SECRET\" >&2; ",
+                    "rm emit; fi; ",
+                    "sleep 0.025; i=$((i + 1)); done",
+                )
+                .into(),
+                health: Some("grep -qx ready .wt/logs/service-verified.log".into()),
+                ready_timeout: Duration::from_secs(3),
+                url: None,
+            },
+            &["cloned-secret-value".into(), "cloned".into(), String::new()],
+        )
+        .unwrap();
+        fs::write(cwd.join("identity"), serde_json::to_vec(&identity).unwrap()).unwrap();
+        assert!(state.healthy);
+        assert_eq!(identity.pid, state.pid);
+        assert_eq!(identity.pgid, state.pgid);
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".env.wt"),
+        "PATH=/invalid-search-path\nDYLD_INSERT_LIBRARIES=/absent.dylib\nSERVICE_SECRET=service-secret-value\nSHORT_SECRET=xZ\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".env.local"),
+        "LOCAL_SECRET=cloned-secret-value\n",
+    )
+    .unwrap();
+    let mut launcher = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "verified_detached_service_redacts_logs_and_rejects_stale_identity",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = launcher.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= Duration::from_secs(5) {
+            launcher.kill().unwrap();
+            launcher.wait().unwrap();
+            panic!("service launcher exceeded deadline");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let identity: wt_core::ProcessIdentity =
+        serde_json::from_slice(&fs::read(dir.path().join("identity")).unwrap()).unwrap();
+    struct Cleanup(wt_core::ProcessIdentity);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if verify_process_identity(&self.0) {
+                let _ = stop_process_group(self.0.pgid, Duration::ZERO);
+            }
+        }
+    }
+    let cleanup = Cleanup(identity);
+    let identity = &cleanup.0;
+    assert!(status.success());
+    assert_eq!(identity.boot_id, current_boot_id());
+    assert_eq!(
+        Some(identity.started_at_us),
+        process_start_time_us(identity.pid)
+    );
+    assert_eq!(None, process_start_time_us(0));
+    assert_eq!(None, process_start_time_us(u32::MAX));
+    assert!(verify_process_identity(identity));
+
+    for invalid in [
+        wt_core::ProcessIdentity {
+            boot_id: "other boot".into(),
+            ..identity.clone()
+        },
+        wt_core::ProcessIdentity {
+            started_at_us: identity.started_at_us + 1,
+            ..identity.clone()
+        },
+        wt_core::ProcessIdentity {
+            pgid: 1,
+            ..identity.clone()
+        },
+    ] {
+        assert!(!verify_process_identity(&invalid));
+        assert!(!stop_verified_service(&invalid).unwrap());
+        assert!(verify_process_identity(identity));
+    }
+    assert!(!verify_process_identity(&wt_core::ProcessIdentity {
+        pgid: process_pgid(std::process::id()).unwrap(),
+        ..identity.clone()
+    }));
+
+    fs::write(dir.path().join("emit"), "").unwrap();
+    let log = dir.path().join(".wt/logs/service-verified.log");
+    let expected = "ready\n[REDACTED]\n[REDACTED] [REDACTED]\n";
+    let start = Instant::now();
+    loop {
+        let contents = fs::read_to_string(&log).unwrap();
+        assert!(!contents.contains("cloned-secret-value"));
+        assert!(!contents.contains("service-secret-value"));
+        assert!(!contents.contains("xZ"));
+        if contents == expected {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "{contents:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!dir.path().join("signaled").exists());
+
+    assert!(stop_verified_service(identity).unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("signaled")).unwrap(),
+        "term"
+    );
+    let start = Instant::now();
+    while verify_process_identity(identity) {
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "service survived SIGKILL"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!stop_verified_service(identity).unwrap());
+}
+
+#[test]
+fn oversized_run_keeps_head_and_tail_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise = "progress output used to exercise the capture window\n".repeat(7000);
+    assert!(noise.len() > 300 * 1024);
+    fs::write(dir.path().join("noise"), noise).unwrap();
+    let output = run_in_workspace_with_redactions(
+        RunOptions {
+            cwd: dir.path().into(),
+            cmd: concat!(
+                "echo 'error: head diagnostic'; cat noise; ",
+                "printf 'fatal: tail diagnostic with secret-value' >&2; exit 3"
+            )
+            .into(),
+            run_id: "head-tail".into(),
+        },
+        &["secret-value".into()],
+    )
+    .unwrap();
+    assert_eq!(output.exit, 3);
+    assert!(output.truncated);
+    assert_eq!(
+        output.errors,
+        [
+            "fatal: tail diagnostic with [REDACTED]",
+            "error: head diagnostic"
+        ]
+    );
+    let log = dir.path().join(output.log);
+    let page = read_log_page(&log, output.cursor.unwrap(), 1).unwrap();
+    assert_eq!(
+        page.lines,
+        ["progress output used to exercise the capture window"]
+    );
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .ends_with("fatal: tail diagnostic with [REDACTED]")
+    );
+
+    // The final tail can start in the middle of a line and still contain the fatal diagnostic.
+    fs::write(dir.path().join("noise"), "x".repeat(350 * 1024)).unwrap();
+    let output = run_in_workspace(RunOptions {
+        cwd: dir.path().into(),
+        cmd: "cat noise; printf 'fatal: embedded tail diagnostic'; exit 3".into(),
+        run_id: "one-line".into(),
+    })
+    .unwrap();
+    assert_eq!(output.errors, ["fatal: embedded tail diagnostic"]);
+}
+
+#[test]
+fn truncated_progress_without_a_diagnostic_is_not_fingerprinted() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("noise"), "building...\n".repeat(30_000)).unwrap();
+    for (id, exit) in [("first", 2), ("second", 3)] {
+        let output = run_in_workspace(RunOptions {
+            cwd: dir.path().into(),
+            cmd: format!("cat noise; exit {exit}"),
+            run_id: id.into(),
+        })
+        .unwrap();
+        assert!(output.truncated);
+        assert!(output.fingerprint.is_none());
+    }
+}
+
+#[test]
+fn context_aware_reducers_keep_causes_and_source_locations() {
+    let fixtures = [
+        (
+            "jest",
+            "FAIL src/api.test.ts\n  ● parses JSON\n\n    TypeError: response is undefined\n\n      at parse (src/api.ts:10:7)\n      at other (src/noise.ts:8:2)\n",
+            &[
+                "FAIL src/api.test.ts",
+                "TypeError: response is undefined",
+                "at parse (src/api.ts:10:7)",
+            ][..],
+            "src/noise",
+        ),
+        (
+            "cargo test",
+            "thread 'request' panicked at src/lib.rs:9:5:\nwrong response\nadditional panic detail\nnote: backtrace follows\nstack backtrace:\n   0: std::panicking::begin_panic\n   1: core::panicking::panic_fmt\n   2: project::request\n             at ./src/lib.rs:10:3\n   3: project::noise\n",
+            &[
+                "wrong response",
+                "additional panic detail",
+                "2: project::request",
+            ][..],
+            "project::noise",
+        ),
+        (
+            "pytest",
+            "test_api.py:42: in test_request\n    parse(response)\nE   TypeError: response was None\nFAILED test_api.py::test_request\n",
+            &[
+                "test_api.py:42: in test_request",
+                "E   TypeError: response was None",
+            ][..],
+            "parse(response)",
+        ),
+        (
+            "go test -json ./...",
+            r#"{"Action":"output","Output":"WARNING: DATA RACE\n"}
+{"Action":"output","Output":"Read at 0x00c by goroutine 7:\n  /src/read.go:24 +0x39\n"}
+{"Action":"output","Output":"Previous write at 0x00c by goroutine 8:\n"}
+{"Action":"fail","Package":"fixture"}
+"#,
+            &[
+                "WARNING: DATA RACE",
+                "Read at 0x00c by goroutine 7:",
+                "/src/read.go:24 +0x39",
+                "Previous write at 0x00c by goroutine 8:",
+            ][..],
+            "Action",
+        ),
+        (
+            "tsc --noEmit",
+            "src/model.ts(2,2): error TS2322: Incompatible types.\n  Types of property 'id' are incompatible.\n    Type 'string' is not assignable to type 'number'.\n\n  indented noise\n",
+            &[
+                "Types of property 'id' are incompatible.",
+                "Type 'string' is not assignable to type 'number'.",
+            ][..],
+            "indented noise",
+        ),
+        (
+            "eslint .",
+            "src/index.js\n  22:14  error  Missing declaration  no-undef\n\nsrc/types.ts\n  6:1  warning  Unused import  no-unused-vars\n✖ 2 problems (1 error, 1 warning)\n",
+            &[
+                "src/index.js: 22:14  error  Missing declaration  no-undef",
+                "src/types.ts: 6:1  warning  Unused import  no-unused-vars",
+            ][..],
+            "problems",
+        ),
+        (
+            "pnpm run ci",
+            "> project@1.0.0 ci\n> run-checks\n/src/widget.ts:11:4 - error TS2345: Invalid widget\n  Missing required property 'name'.\nFAIL src/widget.test.ts\n  ● loads\n    Error: broken widget\n      at create (src/widget.ts:11:4)\n",
+            &[
+                "error TS2345",
+                "Missing required property 'name'.",
+                "FAIL src/widget.test.ts",
+                "Error: broken widget",
+                "at create (src/widget.ts:11:4)",
+            ][..],
+            "project@",
+        ),
+        (
+            "npm run checks",
+            "> checks\nFAIL src/check.test.ts\n  ● check\n    TypeError: invalid check\n      at main (src/check.ts:1:2)\n",
+            &["TypeError: invalid check", "at main (src/check.ts:1:2)"][..],
+            "> checks",
+        ),
+        (
+            "sh -c './run-checks'",
+            "thread 'main' panicked at src/lib.rs:1:2:\nbroken pipe\nstack backtrace:\n  0: core::panicking::panic\n  1: app::run\n",
+            &["panicked at", "broken pipe", "1: app::run"][..],
+            "core::panicking",
+        ),
+    ];
+    for (cmd, raw, expected, noise) in fixtures {
+        let output = reduce_output(cmd, 1, raw, 1, ".wt/logs/fail.log".into());
+        let diagnostics = output.errors.join("\n");
+        for snippet in expected {
+            assert!(
+                diagnostics.contains(snippet),
+                "{cmd} omitted {snippet}: {diagnostics}"
+            );
+        }
+        assert!(
+            !diagnostics.contains(noise),
+            "{cmd} kept {noise}: {diagnostics}"
+        );
+        assert_within_token_budget(
+            cmd,
+            &serde_json::to_string(&output).unwrap(),
+            MAX_RUN_FAIL_TOKENS,
+        )
+        .unwrap();
+    }
 }

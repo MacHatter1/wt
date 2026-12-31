@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod log;
+mod redact;
 mod reduce;
 mod runner;
 mod service;
@@ -17,8 +18,9 @@ pub use runner::{
     run_in_workspace_with_redactions,
 };
 pub use service::{
-    ServiceStartOptions, is_process_alive, process_pgid, start_service, stop_owned_service,
-    stop_process_group,
+    ServiceStartOptions, current_boot_id, is_process_alive, process_pgid, process_start_time_us,
+    start_service, start_service_with_redactions, stop_owned_service, stop_process_group,
+    stop_verified_service, verify_process_identity,
 };
 pub use worker::{ProvisionLock, spawn_detached_worker};
 
