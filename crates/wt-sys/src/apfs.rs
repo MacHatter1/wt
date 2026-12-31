@@ -62,8 +62,13 @@ fn copy_fallback(src: &Path, dst: &Path) -> io::Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".wt-copy-")
         .tempdir_in(parent)?;
-    let result = copy_directory_contents(src, staging.path(), metadata.permissions())
-        .and_then(|()| publish_tree(staging.path(), dst));
+    let result = copy_directory_entries(src, staging.path())
+        .and_then(|()| publish_tree(staging.path(), dst))
+        .and_then(|()| {
+            fs::set_permissions(dst, metadata.permissions()).inspect_err(|_| {
+                let _ = remove_disposable_path(dst);
+            })
+        });
     if result.is_ok() {
         let _ = staging.keep();
     } else {
@@ -134,11 +139,16 @@ fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
     result
 }
 
-fn copy_directory_contents(src: &Path, dst: &Path, permissions: fs::Permissions) -> io::Result<()> {
+fn copy_directory_entries(src: &Path, dst: &Path) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         copy_path(&entry.path(), &dst.join(entry.file_name()))?;
     }
+    Ok(())
+}
+
+fn copy_directory_contents(src: &Path, dst: &Path, permissions: fs::Permissions) -> io::Result<()> {
+    copy_directory_entries(src, dst)?;
     fs::set_permissions(dst, permissions)
 }
 
