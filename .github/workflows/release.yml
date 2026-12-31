@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p wt-cli --target ${{ matrix.target }}
+      - name: Package archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="wt-${TAG}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/wt" dist/stage/wt
+          cp LICENSE README.md dist/stage/
+          tar -czf "dist/${ARCHIVE}" -C dist/stage .
+          shasum -a 256 "dist/${ARCHIVE}" > "dist/${ARCHIVE}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wt-${{ matrix.target }}
+          path: dist/wt-*
+
+  publish:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd artifacts
+          cat *.sha256 > checksums.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/*.tar.gz artifacts/checksums.txt --clobber
+          else
+            gh release create "${TAG}" artifacts/*.tar.gz artifacts/checksums.txt \
+              --title "wt ${TAG}" \
+              --generate-notes
+          fi

@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests (including token-budget gates)
+        run: cargo test --workspace --locked
+      - name: Cross-check Intel macOS target
+        run: cargo check --workspace --all-targets --locked --target x86_64-apple-darwin
+      - name: Run quick APFS benchmark smoke test
+        run: bench/run_bench.sh --quick
