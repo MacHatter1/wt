@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::Value;
 use wt_core::{
-    ErrorCode, WtResult,
+    DependencyAdapterConfig, DependencyStrategy, ErrorCode, WtResult,
     config::{ensure_contained_in_repo, validate_relative_pattern},
 };
 
@@ -49,10 +49,19 @@ pub(crate) const DEPENDENCY_INPUTS: [&str; 29] = [
 
 pub(crate) fn extend_dependency_dir(
     root: &Path,
-    adapter: &wt_core::DependencyAdapterConfig,
+    key: &str,
+    adapter: &DependencyAdapterConfig,
     inputs: &mut Inputs,
 ) -> WtResult<BTreeSet<PathBuf>> {
-    let dir = adapter.dir.as_deref().expect("adapter has a directory");
+    let manager = adapter.resolved_manager(key);
+    let Some(dir) = adapter.dir.as_deref().filter(|_| {
+        adapter.strategy != DependencyStrategy::Skip
+            && wt_sys::DetectedPackageManager::ALL
+                .iter()
+                .any(|pm| pm.name() == Some(manager))
+    }) else {
+        return Ok(BTreeSet::new());
+    };
     let resolved = wt_sys::deps::resolve_dependency_dir(root, dir)?;
     let dir_path = Path::new(dir);
     let mut local = Inputs::new();

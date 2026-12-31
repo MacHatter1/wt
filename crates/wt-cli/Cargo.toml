@@ -1,6 +1,6 @@
 [package]
 name = "wt-cli"
-description = "Zero-bloat, agent-first Git worktree workspace engine for macOS (APFS CoW, zero daemon, zero sudo)"
+description = "Git worktree workspace management and MCP tools for macOS"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

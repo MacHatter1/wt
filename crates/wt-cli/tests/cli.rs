@@ -1,9 +1,10 @@
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -40,7 +41,14 @@ impl Fixture {
     }
 
     fn wt(&self, args: &[&str]) -> Output {
-        wt(&self.repo, args)
+        capture(self.wt_command().args(args))
+    }
+
+    fn wt_command(&self) -> Command {
+        let mut wt = command(&self.repo, WT);
+        wt.env("HOME", self.temp.path())
+            .env("XDG_CACHE_HOME", self.temp.path());
+        wt
     }
 }
 
@@ -281,7 +289,7 @@ fn claude_host_stdout_is_only_the_absolute_path() {
 }
 
 #[test]
-fn mcp_stdio_lists_four_tools_and_ignores_notifications() {
+fn mcp_stdio_lists_tools_and_ignores_notifications() {
     let fixture = Fixture::new();
     let input = fixture.temp.path().join("requests.jsonl");
     let mut file = fs::File::create(&input).unwrap();
@@ -289,7 +297,9 @@ fn mcp_stdio_lists_four_tools_and_ignores_notifications() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"finish","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wt_finish","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wt_unknown","arguments":{}}}),
     ] {
         writeln!(file, "{request}").unwrap();
     }
@@ -298,17 +308,36 @@ fn mcp_stdio_lists_four_tools_and_ignores_notifications() {
             .arg("mcp")
             .stdin(fs::File::open(input).unwrap()),
     ));
-    let responses = output.lines().map(value).collect::<Vec<_>>();
-    assert_eq!(responses.len(), 3);
-    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
-    let names = responses[1]["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let responses = output
+        .lines()
+        .map(value)
+        .map(|reply| (reply["id"].as_u64().unwrap(), reply))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(responses.len(), 5);
+    assert_eq!(responses[&1]["result"]["protocolVersion"], "2024-11-05");
+    let tools = responses[&2]["result"]["tools"].as_array().unwrap();
+    let names = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["open", "run", "inspect", "finish"]);
-    let failure = &responses[2]["result"];
+    assert_eq!(
+        names,
+        [
+            "wt_open",
+            "wt_adopt",
+            "wt_list",
+            "wt_run",
+            "wt_inspect",
+            "wt_finish"
+        ]
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["sparse"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
+    assert_eq!(responses[&4]["result"], json!({}));
+    assert_eq!(responses[&5]["error"]["code"], -32602);
+    let failure = &responses[&3]["result"];
     assert_eq!(failure["isError"], true);
     assert_eq!(
         value(failure["content"][0]["text"].as_str().unwrap())["error"]["code"],
@@ -351,12 +380,18 @@ fn split_grants_and_zero_wait() {
     )));
     assert_eq!(pending["status"], "provisioning");
     assert!(worktree.join(".env.local").is_file());
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let lease = store.get_worker_lease(id).unwrap().unwrap();
+    assert_eq!(lease.pgid, i32::try_from(lease.pid).unwrap());
+    assert!(lease.started_at_us > 0 && !lease.boot_id.is_empty() && lease.generation > 0);
     let ready = value(&checked(wt(
         &worktree,
         &["adopt", "--wait", "--timeout", "5", "--json"],
     )));
     assert_eq!(ready["status"], "ready");
     assert!(worktree.join(".wt/setup-ran").is_file());
+    wait_until(|| store.get_worker_lease(id).unwrap().is_none());
 
     fs::write(
         fixture.repo.join(".git/info/exclude"),
@@ -366,7 +401,9 @@ fn split_grants_and_zero_wait() {
     fs::write(worktree.join(".DS_Store"), "Finder metadata").unwrap();
     checked(wt(
         &worktree,
-        &["finish", "--land", "--branch", "landed", "--json"],
+        &[
+            "finish", "--land", "--branch", "landed", "--force", "--json",
+        ],
     ));
     assert!(!worktree.exists());
     checked(git(
@@ -420,7 +457,7 @@ fn discard_passes_volume_deletion_to_compose_only_when_requested() {
     let fixture = Fixture::new();
     fs::write(
         fixture.repo.join(".worktree.toml"),
-        "[compose]\nfile = 'compose.yml'\n",
+        "[compose]\nfile = 'compose.yml'\nproject = 'my-explicit-project'\n",
     )
     .unwrap();
     fs::write(fixture.repo.join("compose.yml"), "services: {}\n").unwrap();
@@ -462,6 +499,7 @@ fn discard_passes_volume_deletion_to_compose_only_when_requested() {
     let calls = fs::read_to_string(log).unwrap();
     let calls = calls.lines().collect::<Vec<_>>();
     assert_eq!(calls.len(), 4);
+    assert!(calls[1].starts_with("compose -p my-explicit-project "));
     assert!(calls[1].ends_with(" down"));
     assert!(calls[3].ends_with(" down -v"));
 }
@@ -1450,7 +1488,7 @@ fn open_with_sparse_fsmonitor_and_build_cache_env() {
     fs::write(fixture.repo.join("backend/server.go"), "package main\n").unwrap();
     fs::write(
         fixture.repo.join(".worktree.toml"),
-        "[git]\nfsmonitor = true\n\n[cache]\nturbo = true\ngo_build = true\n",
+        "[git]\nfsmonitor = true\nsparse = ['backend']\n\n[deps.backend]\nmanager = 'npm'\ndir = 'backend'\nstrategy = 'skip'\n\n[cache]\nturbo = true\ngo_build = true\n",
     )
     .unwrap();
     checked(git(&fixture.repo, &["add", "."]));
@@ -1466,6 +1504,19 @@ fn open_with_sparse_fsmonitor_and_build_cache_env() {
     let ws = PathBuf::from(opened["cwd"].as_str().unwrap());
     assert_eq!(opened["ready"], true);
     assert!(ws.join("frontend/app.ts").is_file());
+    assert!(!ws.join("backend").exists());
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    assert_eq!(
+        store
+            .get_workspace_sparse(opened["id"].as_str().unwrap())
+            .unwrap(),
+        Some(vec!["frontend".to_owned()]),
+    );
+    checked(wt(&ws, &["adopt", "--wait", "--force"]));
+    assert_eq!(
+        checked(git(&ws, &["sparse-checkout", "list"])).trim(),
+        "frontend"
+    );
     assert!(!ws.join("backend").exists());
 
     let env_wt = fs::read_to_string(ws.join(".env.wt")).unwrap();
@@ -1484,4 +1535,823 @@ fn open_with_sparse_fsmonitor_and_build_cache_env() {
         value(&String::from_utf8(bad.stdout).unwrap())["error"]["code"],
         "E_PATH_ESCAPE"
     );
+}
+
+fn error_payload(output: Output, code: &str) -> Value {
+    assert!(!output.status.success(), "{output:?}");
+    let error = value(&String::from_utf8(output.stdout).unwrap())["error"].clone();
+    assert_eq!(error["code"], code, "{error}");
+    error
+}
+
+fn opened_workspace(fixture: &Fixture) -> (String, PathBuf) {
+    let opened = value(&checked(fixture.wt(&["open", "--json"])));
+    assert_eq!(opened["status"], "ready", "{opened}");
+    (
+        opened["id"].as_str().unwrap().to_owned(),
+        PathBuf::from(opened["cwd"].as_str().unwrap()),
+    )
+}
+
+#[test]
+fn finish_protects_ignored_files_in_both_modes() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".gitignore"),
+        ".env.local\nnode_modules/\n*.private\n",
+    )
+    .unwrap();
+    checked(git(&fixture.repo, &["add", ".gitignore"]));
+    checked(git(
+        &fixture.repo,
+        &["commit", "-m", "Ignore fixture files"],
+    ));
+    for mode in ["--land", "--discard"] {
+        let (_, path) = opened_workspace(&fixture);
+        fs::create_dir_all(path.join("apps/web/node_modules")).unwrap();
+        fs::write(path.join("apps/web/node_modules/cache"), "disposable").unwrap();
+        fs::write(path.join(".env.local"), "edited locally").unwrap();
+        fs::write(path.join("apps/web/dev.private"), "private notes").unwrap();
+        let denied = error_payload(wt(&path, &["finish", mode, "--json"]), "E_DIRTY_WORKTREE");
+        assert!(denied["msg"].as_str().unwrap().contains("--force"));
+        let keys = denied["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(
+            keys.contains(&json!(".env.local")) && keys.contains(&json!("apps/web/dev.private"))
+        );
+        assert_eq!(
+            fs::read_to_string(path.join(".env.local")).unwrap(),
+            "edited locally"
+        );
+        checked(wt(&path, &["finish", mode, "--force"]));
+        assert!(!path.exists());
+    }
+    let (_, path) = opened_workspace(&fixture);
+    fs::create_dir_all(path.join("node_modules")).unwrap();
+    fs::write(path.join("node_modules/cache"), "disposable").unwrap();
+    checked(wt(&path, &["finish", "--discard"]));
+}
+
+#[test]
+fn finish_protects_dirty_submodules_even_with_git_ignore_setting() {
+    let fixture = Fixture::new();
+    let submodule = Fixture::new();
+    checked(git(
+        &fixture.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            submodule.repo.to_str().unwrap(),
+            "vendor",
+        ],
+    ));
+    checked(git(
+        &fixture.repo,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.vendor.ignore",
+            "all",
+        ],
+    ));
+    checked(git(&fixture.repo, &["add", ".gitmodules"]));
+    checked(git(&fixture.repo, &["commit", "-m", "Add submodule"]));
+    let (_, path) = opened_workspace(&fixture);
+    checked(git(
+        &path,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    ));
+    fs::write(path.join("vendor/README"), "local submodule changes").unwrap();
+    let denied = error_payload(
+        wt(&path, &["finish", "--discard", "--json"]),
+        "E_DIRTY_WORKTREE",
+    );
+    assert!(denied["msg"].as_str().unwrap().contains("dirty submodules"));
+    assert_eq!(
+        fs::read_to_string(path.join("vendor/README")).unwrap(),
+        "local submodule changes"
+    );
+    checked(git(&path.join("vendor"), &["restore", "README"]));
+    let submodule_git_dir = checked(git(
+        &path.join("vendor"),
+        &["rev-parse", "--absolute-git-dir"],
+    ));
+    let info = Path::new(submodule_git_dir.trim()).join("info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("exclude"), "local-notes\n").unwrap();
+    fs::write(path.join("vendor/local-notes"), "ignored submodule notes").unwrap();
+    let denied = error_payload(
+        wt(&path, &["finish", "--discard", "--json"]),
+        "E_DIRTY_WORKTREE",
+    );
+    assert_eq!(denied["keys"], json!(["vendor/local-notes"]));
+    checked(wt(&path, &["finish", "--discard", "--force"]));
+    assert!(!path.exists());
+}
+
+#[test]
+fn inspect_rejects_symlink_logs_and_invalid_ids() {
+    let fixture = Fixture::new();
+    let (_, path) = opened_workspace(&fixture);
+    fs::write(path.join(".env"), "FIXTURE=local fixture data\n").unwrap();
+    fs::create_dir_all(path.join(".wt/logs")).unwrap();
+    std::os::unix::fs::symlink("../../.env", path.join(".wt/logs/service-demo.log")).unwrap();
+    error_payload(
+        wt(&path, &["inspect", "--log", "service-demo", "--json"]),
+        "E_PATH_ESCAPE",
+    );
+    for invalid in ["../demo", "demo/child", "foo..bar", "demo\\child", ""] {
+        error_payload(
+            wt(&path, &["inspect", "--log", invalid, "--json"]),
+            "E_INVALID_ARGS",
+        );
+    }
+}
+
+#[test]
+fn list_joins_managed_and_unmanaged_worktrees() {
+    let fixture = Fixture::new();
+    fs::write(fixture.repo.join(".worktree.toml"), "[ports]\nweb = 0\n").unwrap();
+    checked(fixture.wt(&["trust", "--exec"]));
+    let (id, path) = opened_workspace(&fixture);
+    checked(git(
+        &fixture.repo,
+        &["worktree", "lock", path.to_str().unwrap()],
+    ));
+    let rows = value(&checked(fixture.wt(&["list", "--json"])));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let main = rows.iter().find(|row| row["branch"] == "main").unwrap();
+    assert!(main["id"].is_null() && main["status"].is_null() && main["deps"].is_null());
+    assert_eq!(main["locked"], false);
+    let managed = rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(managed["path"], json!(path));
+    assert_eq!(managed["status"], "ready");
+    assert_eq!(managed["deps"], "skipped");
+    assert!(managed["ports"]["web"].as_u64().unwrap() > 0);
+    assert_eq!(managed["services"], json!([]));
+    assert_eq!(managed["locked"], true);
+    let human = checked(fixture.wt(&["ls"]));
+    assert!(human.contains("unmanaged") && human.contains("ready") && human.contains("[locked]"));
+}
+
+#[test]
+fn untrust_revokes_only_requested_checkout_scopes() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        "[files]\nclone = ['.env.local']\n[services.example]\ncmd = 'true'\n",
+    )
+    .unwrap();
+    checked(fixture.wt(&["trust", "--all"]));
+    let (id, path) = opened_workspace(&fixture);
+    checked(wt(&path, &["trust", "--all"]));
+    assert_eq!(
+        value(&checked(wt(&path, &["untrust", "--all", "--json"])))["revoked"],
+        2
+    );
+    assert_eq!(
+        value(&checked(fixture.wt(&["untrust", "--secrets", "--json"])))["revoked"],
+        1
+    );
+    let blocked = error_payload(wt(&path, &["adopt", &id, "--json"]), "E_UNTRUSTED_CONFIG");
+    assert_eq!(blocked["keys"], json!(["secrets"]));
+    assert_eq!(
+        value(&checked(fixture.wt(&["untrust", "--exec", "--json"])))["revoked"],
+        1
+    );
+    assert_eq!(
+        value(&checked(fixture.wt(&["untrust", "--all", "--json"])))["revoked"],
+        0
+    );
+}
+
+#[test]
+fn deinit_restores_direct_hooks_and_agents_after_reinstall() {
+    let fixture = Fixture::new();
+    let hook = fixture.repo.join(".git/hooks/post-checkout");
+    let original = "#!/bin/sh\nexit 0\n";
+    fs::write(&hook, original).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let agents = fixture.repo.join("AGENTS.md");
+    fs::write(&agents, "Existing instructions without a final newline").unwrap();
+    checked(fixture.wt(&["init", "--hooks", "--agents"]));
+    let script = fs::read_to_string(&hook).unwrap();
+    fs::write(&hook, format!("{script}# stale generated script\n")).unwrap();
+    checked(fixture.wt(&["init", "--hooks", "--agents"]));
+    assert_eq!(fs::read_to_string(&hook).unwrap(), script);
+    assert_eq!(
+        fs::read_to_string(hook.with_extension("wt-original")).unwrap(),
+        original
+    );
+    let output = value(&checked(fixture.wt(&["deinit", "--json"])));
+    assert_eq!(output, json!({"hooks": true, "agents": true}));
+    assert_eq!(
+        checked(git(
+            &fixture.repo,
+            &["config", "--local", "--get", "core.hooksPath"]
+        ))
+        .trim(),
+        ".git/hooks"
+    );
+    assert_eq!(fs::read_to_string(&hook).unwrap(), original);
+    assert_eq!(
+        fs::metadata(hook).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_to_string(agents).unwrap(),
+        "Existing instructions without a final newline"
+    );
+    assert_eq!(
+        value(&checked(fixture.wt(&["deinit", "--all", "--json"]))),
+        json!({"hooks": false, "agents": false})
+    );
+}
+
+#[test]
+fn deinit_removes_wrapper_and_restores_inherited_hooks_path() {
+    let fixture = Fixture::new();
+    checked(git(
+        &fixture.repo,
+        &["config", "--local", "--unset", "core.hooksPath"],
+    ));
+    let hooks = fixture.repo.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let original = hooks.join("post-checkout");
+    fs::write(&original, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o755)).unwrap();
+    let global = fixture.temp.path().join("gitconfig");
+    fs::write(&global, "[core]\n    hooksPath = hooks\n").unwrap();
+    let wt = |args: &[&str]| {
+        checked(capture(
+            fixture
+                .wt_command()
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", &global),
+        ))
+    };
+    wt(&["init", "--hooks", "--agents"]);
+    let wrapper = fixture.repo.join(".git/wt/hooks");
+    assert!(wrapper.join("post-checkout").is_file());
+    wt(&["deinit", "--hooks"]);
+    assert!(!wrapper.exists());
+    assert!(fixture.repo.join("AGENTS.md").exists());
+    assert!(
+        !git(
+            &fixture.repo,
+            &["config", "--local", "--get", "core.hooksPath"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(original).unwrap(), "#!/bin/sh\nexit 3\n");
+    wt(&["deinit", "--agents"]);
+    assert!(!fixture.repo.join("AGENTS.md").exists());
+}
+
+#[test]
+fn force_adopt_reprovisions_named_dependency_targets() {
+    let fixture = Fixture::new();
+    for dir in ["apps/one", "apps/two"] {
+        fs::create_dir_all(fixture.repo.join(dir)).unwrap();
+        fs::write(fixture.repo.join(dir).join("package.json"), "{}").unwrap();
+    }
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        r#"
+[deps.one]
+manager = 'npm'
+dir = 'apps/one'
+run = 'mkdir -p node_modules && touch node_modules/one'
+[deps.two]
+manager = 'npm'
+dir = 'apps/two'
+run = 'mkdir -p node_modules && touch node_modules/two'
+[deps.skipped]
+manager = 'npm'
+dir = 'missing'
+strategy = 'skip'
+run = 'exit 42'
+"#,
+    )
+    .unwrap();
+    checked(git(&fixture.repo, &["add", "."]));
+    checked(git(&fixture.repo, &["commit", "-m", "Add named targets"]));
+    checked(fixture.wt(&["trust", "--exec"]));
+    let (_, path) = opened_workspace(&fixture);
+    let first = path.join("apps/one/node_modules/one");
+    let second = path.join("apps/two/node_modules/two");
+    assert!(first.is_file() && second.is_file());
+    assert!(!path.join("apps/one/node_modules/two").exists());
+    fs::remove_file(&first).unwrap();
+    fs::remove_file(&second).unwrap();
+    checked(wt(&path, &["adopt", "--wait"]));
+    assert!(!first.exists() && !second.exists());
+    let adopted = value(&checked(wt(
+        &path,
+        &["adopt", "--force", "--wait", "--json"],
+    )));
+    assert_eq!(adopted["status"], "ready", "{adopted}");
+    assert!(first.is_file() && second.is_file());
+}
+
+#[test]
+fn run_uses_the_invoking_subdirectory_with_workspace_env_and_logs() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.repo.join("apps/web space")).unwrap();
+    fs::write(fixture.repo.join("apps/web space/marker"), "relative").unwrap();
+    checked(git(&fixture.repo, &["add", "."]));
+    checked(git(
+        &fixture.repo,
+        &["commit", "-m", "Add subdirectory fixture"],
+    ));
+    let (_, path) = opened_workspace(&fixture);
+    let (_, other) = opened_workspace(&fixture);
+    fs::write(path.join(".env.wt"), "WT_FIXTURE=from_root\n").unwrap();
+    let dir = path.join("apps/web space");
+    for workspace in [None, Some(path.as_path())] {
+        let mut args = vec!["run", "--json"];
+        if let Some(workspace) = workspace {
+            args.push(workspace.to_str().unwrap());
+        }
+        args.extend([
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -f marker && test \"$WT_FIXTURE\" = from_root",
+        ]);
+        let output = value(&checked(wt(&dir, &args)));
+        assert_eq!(output["ok"], true);
+        assert!(path.join(output["log"].as_str().unwrap()).is_file());
+        assert!(!dir.join(".wt").exists());
+    }
+    checked(wt(
+        &dir,
+        &["run", other.to_str().unwrap(), "--", "test", "-f", "README"],
+    ));
+}
+
+struct RunningChild(Child);
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "fixture deadline expired");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn mcp_adopts_lists_and_serves_requests_during_run() {
+    let fixture = Fixture::new();
+    let (_, path) = opened_workspace(&fixture);
+    let raw = fixture.temp.path().join("raw");
+    checked(git(
+        &fixture.repo,
+        &["worktree", "add", "--detach", raw.to_str().unwrap()],
+    ));
+    let mut child = RunningChild(
+        fixture
+            .wt_command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(value(&line.unwrap())).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = |id, method, params: Value| {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    };
+    let call = |name, arguments: Value| json!({"name": name, "arguments": arguments});
+    let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let payload = |reply: &Value| value(reply["result"]["content"][0]["text"].as_str().unwrap());
+
+    send(
+        1,
+        "tools/call",
+        call("wt_adopt", json!({"path":raw,"wait":true,"timeout":4})),
+    );
+    let adopted = receive();
+    assert_eq!(adopted["id"], 1);
+    assert_eq!(adopted["result"]["isError"], false, "{adopted}");
+    assert_eq!(payload(&adopted)["status"], "ready");
+
+    send(
+        2,
+        "tools/call",
+        call(
+            "wt_run",
+            json!({
+                "workspace":path,
+                "cmd":["/bin/sh", "-c",
+                    "touch .wt/run-started; for t in 1 2 3 4 5 6 7 8 9 10 11 12; do test ! -e .wt/run-release || exit 0; sleep 1; done; exit 1"]
+            }),
+        ),
+    );
+    wait_until(|| path.join(".wt/run-started").is_file());
+    send(
+        3,
+        "tools/call",
+        call("wt_inspect", json!({"workspace":path})),
+    );
+    send(4, "tools/call", call("wt_list", json!({})));
+    send(5, "ping", json!({}));
+    let mut remaining = std::collections::BTreeSet::from([3, 4, 5]);
+    for _ in 0..3 {
+        let reply = receive();
+        let id = reply["id"].as_u64().unwrap();
+        assert!(
+            remaining.remove(&id),
+            "unexpected response during run: {reply}"
+        );
+        match id {
+            3 => assert_eq!(payload(&reply)["status"], "ready"),
+            4 => assert!(
+                payload(&reply)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["path"] == payload(&adopted)["cwd"]
+                        && entry["id"] == payload(&adopted)["id"])
+            ),
+            5 => assert_eq!(reply["result"], json!({})),
+            _ => unreachable!(),
+        }
+    }
+    fs::write(path.join(".wt/run-release"), "").unwrap();
+    let ran = receive();
+    assert_eq!(ran["id"], 2);
+    assert_eq!(payload(&ran)["ok"], true);
+    drop(stdin);
+    wait_until(|| child.0.try_wait().unwrap().is_some());
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
+#[test]
+fn mcp_marks_degraded_provisioning_as_tool_error() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        "[hooks]\nsetup = 'setup.sh'\n",
+    )
+    .unwrap();
+    fs::write(fixture.repo.join("setup.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(
+        fixture.repo.join("setup.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    checked(git(&fixture.repo, &["add", "."]));
+    checked(git(
+        &fixture.repo,
+        &["commit", "-m", "Add failing setup hook"],
+    ));
+    checked(fixture.wt(&["trust", "--exec"]));
+    let raw = fixture.temp.path().join("raw");
+    checked(git(
+        &fixture.repo,
+        &["worktree", "add", "--detach", raw.to_str().unwrap()],
+    ));
+    let input = fixture.temp.path().join("mcp-input");
+    let mut file = fs::File::create(&input).unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wt_open"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wt_adopt","arguments":{"path":raw,"wait":true}}}),
+    ] {
+        writeln!(file, "{request}").unwrap();
+    }
+    let output = checked(capture(
+        fixture
+            .wt_command()
+            .arg("mcp")
+            .stdin(fs::File::open(input).unwrap()),
+    ));
+    assert_eq!(output.lines().count(), 2);
+    for reply in output.lines().map(value) {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let payload = value(reply["result"]["content"][0]["text"].as_str().unwrap());
+        assert_eq!(payload["status"], "degraded-deps");
+    }
+}
+
+#[test]
+fn inspect_and_run_recover_abandoned_provisioning_and_adopt_retries_it() {
+    let fixture = Fixture::new();
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    for recovery in ["inspect", "run", "adopt"] {
+        let (id, path) = opened_workspace(&fixture);
+        let mut record = store.get_workspace(&id).unwrap().unwrap();
+        record.status = wt_core::ProvisionStatus::Provisioning;
+        record.deps = wt_core::DepsState::Provisioning;
+        store.upsert_workspace(&record).unwrap();
+        let mut state = wt_store::read_state_file(&path).unwrap().unwrap();
+        state.status = record.status;
+        state.deps = record.deps;
+        wt_store::write_state_file(&path, &state).unwrap();
+        let lease = wt_core::WorkerLease {
+            workspace_id: id.clone(),
+            generation: 1,
+            pid: u32::MAX,
+            pgid: i32::MAX,
+            started_at_us: 1,
+            boot_id: wt_exec::current_boot_id(),
+        };
+        store.set_worker_lease(&lease).unwrap();
+        let lock = wt_exec::ProvisionLock::try_acquire(&path).unwrap().unwrap();
+        let pending = value(&checked(wt(&path, &["inspect", "--json"])));
+        assert_eq!(pending["status"], "provisioning");
+        assert_eq!(store.get_worker_lease(&id).unwrap(), Some(lease));
+        drop(lock);
+        match recovery {
+            "inspect" => {
+                let failed = value(&checked(wt(&path, &["inspect", "--json"])));
+                assert_eq!(failed["status"], "failed");
+                assert!(
+                    failed["last_error"]["fix"]
+                        .as_str()
+                        .unwrap()
+                        .contains("wt adopt --wait")
+                );
+            }
+            "run" => {
+                let failed = error_payload(
+                    wt(
+                        &path,
+                        &["run", "--wait-timeout", "0", "--json", "--", "true"],
+                    ),
+                    "E_PROVISION_TIMEOUT",
+                );
+                assert!(failed["fix"].as_str().unwrap().contains("wt adopt --wait"));
+            }
+            "adopt" => {
+                let recovered = value(&checked(wt(&path, &["adopt", "--wait", "--json"])));
+                assert_eq!(recovered["status"], "ready");
+            }
+            _ => unreachable!(),
+        }
+        let status = if recovery == "adopt" {
+            wt_core::ProvisionStatus::Ready
+        } else {
+            wt_core::ProvisionStatus::Failed
+        };
+        assert_eq!(store.get_workspace(&id).unwrap().unwrap().status, status);
+        assert!(store.get_worker_lease(&id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn service_persists_failed_health_and_redacts_cloned_secrets() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        r#"
+[files]
+clone = ['.env.local']
+[services.test]
+cmd = '. ./.env.local; printf "%s\n" "$SERVICE_KEY"; exec sleep 20'
+health = 'false'
+ready_timeout_secs = 0
+"#,
+    )
+    .unwrap();
+    let secret = "a-cloned-service-secret";
+    fs::write(
+        fixture.repo.join(".env.local"),
+        format!("SERVICE_KEY={secret}\n"),
+    )
+    .unwrap();
+    checked(fixture.wt(&["trust", "--all"]));
+    let (id, path) = opened_workspace(&fixture);
+    let service = value(&checked(wt(&path, &["run", "--service", "test", "--json"])));
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    let ownership = store.list_service_ownership(&id).unwrap().pop().unwrap();
+    assert_eq!(service["pid"], ownership.pid);
+    assert_eq!(service["healthy"], false);
+    assert!(!ownership.healthy);
+    let identity = wt_core::ProcessIdentity {
+        pid: ownership.pid,
+        pgid: ownership.pgid,
+        boot_id: ownership.boot_id.unwrap(),
+        started_at_us: ownership.started_at_us.unwrap(),
+    };
+    assert!(wt_exec::verify_process_identity(&identity));
+    let inspected = value(&checked(wt(&path, &["inspect", "--json"])));
+    assert_eq!(inspected["services"][0]["healthy"], false);
+    let reused = value(&checked(wt(&path, &["run", "--service", "test", "--json"])));
+    assert_eq!(reused["pid"], identity.pid);
+    assert_eq!(reused["healthy"], false);
+    let log = path.join(".wt/logs/service-test.log");
+    wait_until(|| fs::read_to_string(&log).is_ok_and(|contents| !contents.is_empty()));
+    let raw = fs::read_to_string(log).unwrap();
+    assert!(!raw.contains(secret) && raw.contains("[REDACTED]"), "{raw}");
+    let inspected = value(&checked(wt(
+        &path,
+        &["inspect", "--log", "service-test", "--json"],
+    )));
+    assert_eq!(inspected["lines"], json!(["[REDACTED]"]));
+    checked(wt(&path, &["finish", "--discard", "--force"]));
+    wait_until(|| !wt_exec::verify_process_identity(&identity));
+}
+
+#[test]
+fn gc_prunes_cache_without_reclaiming_locked_worktree_runtime() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        "[cache]\nmax_bytes = 0\nmax_age_days = 30\n[ports]\nweb = 0\n",
+    )
+    .unwrap();
+    checked(fixture.wt(&["trust", "--exec"]));
+    let (id, path) = opened_workspace(&fixture);
+    checked(git(
+        &fixture.repo,
+        &["worktree", "lock", path.to_str().unwrap()],
+    ));
+    fs::remove_dir_all(&path).unwrap();
+    let cache_base = if cfg!(target_os = "macos") {
+        fixture.temp.path().join("Library/Caches")
+    } else {
+        fixture.temp.path().to_path_buf()
+    };
+    let entry = cache_base.join("wt/deps/cached-dependencies");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("fixture"), b"four").unwrap();
+    let report = value(&checked(fixture.wt(&["gc", "--json"])));
+    assert_eq!(report["stale"], json!([]));
+    assert_eq!(report["prunable"], json!([]));
+    assert_eq!(report["cache_pruned"]["removed_entries"], 0);
+    assert!(entry.is_dir());
+
+    opened_workspace(&fixture);
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    assert!(store.get_workspace(&id).unwrap().is_some());
+    let applied = value(&checked(fixture.wt(&["gc", "--apply", "--json"])));
+    assert_eq!(
+        applied["cache_pruned"],
+        json!({"removed_entries":1,"removed_staging":0,"reclaimed_bytes":4})
+    );
+    assert!(!entry.exists());
+    assert!(store.get_workspace(&id).unwrap().is_some());
+    assert!(
+        wt_store::get_ports(&store, &id)
+            .unwrap()
+            .contains_key("web")
+    );
+    assert!(
+        wt_sys::worktree_list_porcelain(&fixture.repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == path && entry.locked)
+    );
+}
+
+#[test]
+fn finish_releases_the_repository_lock_during_teardown() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        "[hooks]\nteardown = 'teardown.sh'\n",
+    )
+    .unwrap();
+    let script = fixture.repo.join("teardown.sh");
+    fs::write(&script, "#!/bin/sh\ntouch .wt/teardown-started\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n  if test -f .wt/teardown-release; then exit 0; fi\n  sleep 1\ndone\nexit 1\n").unwrap();
+    fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    checked(git(&fixture.repo, &["add", "."]));
+    checked(git(
+        &fixture.repo,
+        &["commit", "-m", "Add gated teardown hook"],
+    ));
+    checked(fixture.wt(&["trust", "--exec"]));
+    let (_, path) = opened_workspace(&fixture);
+    let mut finish = RunningChild(
+        command(&path, WT)
+            .args(["finish", "--discard"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| path.join(".wt/teardown-started").is_file());
+    let lock = wt_store::RepoLock::try_acquire(&fixture.repo.join(".git/wt/repo.lock")).unwrap();
+    assert!(lock.is_some());
+    drop(lock);
+    fs::write(path.join(".wt/teardown-release"), "").unwrap();
+    wait_until(|| finish.0.try_wait().unwrap().is_some());
+    assert!(finish.0.wait().unwrap().success());
+}
+
+#[test]
+fn service_cleanup_and_restart_check_stored_process_identity() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join(".worktree.toml"),
+        "[services.test]\ncmd = 'exec sleep 15'\n",
+    )
+    .unwrap();
+    checked(fixture.wt(&["trust", "--exec"]));
+    let (_, witness) = wt_exec::start_service_with_redactions(
+        wt_exec::ServiceStartOptions {
+            cwd: fixture.repo.clone(),
+            name: "witness".into(),
+            cmd: "exec sleep 30".into(),
+            health: None,
+            ready_timeout: Duration::ZERO,
+            url: None,
+        },
+        &[],
+    )
+    .unwrap();
+    struct Stop(wt_core::ProcessIdentity);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = wt_exec::stop_verified_service(&self.0);
+        }
+    }
+    let witness = Stop(witness);
+    let store = wt_store::Store::open(&fixture.repo.join(".git/wt/state.sqlite3")).unwrap();
+    for mode in ["restart", "finish", "gc", "lazy"] {
+        let (id, path) = opened_workspace(&fixture);
+        store
+            .record_service_ownership(
+                &id,
+                &wt_core::ServiceOwnership {
+                    name: "test".into(),
+                    pid: witness.0.pid,
+                    pgid: witness.0.pgid,
+                    started_at_us: Some(witness.0.started_at_us + 1),
+                    boot_id: Some(witness.0.boot_id.clone()),
+                    url: None,
+                    healthy: true,
+                },
+            )
+            .unwrap();
+        match mode {
+            "restart" => {
+                let service = value(&checked(wt(&path, &["run", "--service", "test", "--json"])));
+                assert_ne!(service["pid"], witness.0.pid);
+                checked(wt(&path, &["finish", "--discard"]));
+            }
+            "finish" => {
+                checked(wt(&path, &["finish", "--discard"]));
+            }
+            "gc" | "lazy" => {
+                fs::remove_dir_all(&path).unwrap();
+                if mode == "gc" {
+                    checked(fixture.wt(&["gc", "--apply"]));
+                } else {
+                    opened_workspace(&fixture);
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(store.list_service_ownership(&id).unwrap().is_empty());
+        assert!(
+            wt_exec::verify_process_identity(&witness.0),
+            "{mode} signaled an unrelated process"
+        );
+    }
+}
+
+#[test]
+fn cli_identifies_this_wt_and_hides_the_hook_flag() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        checked(fixture.wt(&["--version"])).trim(),
+        concat!("wt ", env!("CARGO_PKG_VERSION"), " (MacHatter1/wt)")
+    );
+    assert!(!checked(fixture.wt(&["adopt", "--help"])).contains("--from-hook"));
 }

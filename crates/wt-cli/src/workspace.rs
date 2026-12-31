@@ -10,8 +10,9 @@ use std::{
 
 use serde_json::{Value, json};
 use wt_core::{
-    DependencyStrategy, DepsState, ErrorCode, InspectOutput, OpenOutput, ProvisionStatus,
-    TrustScope, WorkspaceRecord, WorkspaceStateFile, WorktreeConfig, WorktreeInclude, WtResult,
+    DependencyStrategy, DepsState, ErrorCode, InspectOutput, OpenOutput, ProcessIdentity,
+    ProvisionStatus, ServiceOwnership, ServiceState, StructuredError, TrustScope, WorkerLease,
+    WorkspaceRecord, WorkspaceStateFile, WorktreeConfig, WorktreeInclude, WtError, WtResult,
     config::{ensure_contained_in_repo, validate_relative_pattern},
 };
 use wt_exec::{ProvisionLock, RunOptions, ServiceStartOptions};
@@ -52,7 +53,7 @@ impl Repo {
         RepoLock::acquire(&self.common.join("wt/repo.lock"))
     }
 
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         self.root.display().to_string()
     }
 }
@@ -131,7 +132,7 @@ impl Recipe {
         let include_source = local_path(root, INCLUDE)?
             .map(fs::read_to_string)
             .transpose()?;
-        let config = config_source
+        let mut config = config_source
             .as_deref()
             .map(WorktreeConfig::from_toml_str)
             .transpose()?
@@ -144,16 +145,20 @@ impl Recipe {
         if config.requires_secret_trust(include.as_ref()) {
             trust.push(TrustScope::Secrets);
         }
-        let automatic_install = wt_sys::deps::dependency_targets(path, Some(&config))?
-            .iter()
-            .any(|(manager, _)| {
-                manager.name().is_some_and(|name| {
-                    config
-                        .deps
-                        .get(name)
-                        .is_none_or(|adapter| adapter.strategy != DependencyStrategy::Skip)
-                })
-            });
+        // Keep skip rules for root detection, with no dependency directory to inspect.
+        config.deps.retain(|key, adapter| {
+            adapter.strategy != DependencyStrategy::Skip
+                || adapter.dir.is_none()
+                || adapter.resolved_manager(key) == key
+        });
+        for adapter in config.deps.values_mut() {
+            if adapter.strategy == DependencyStrategy::Skip {
+                adapter.dir = None;
+                adapter.run = None;
+            }
+        }
+        let automatic_install =
+            !wt_sys::dependency_targets_with_adapters(path, Some(&config))?.is_empty();
         if config.requires_exec_trust()
             || config.compose.is_some()
             || automatic_install
@@ -164,6 +169,7 @@ impl Recipe {
         let mut exec_inputs = BTreeSet::from(crate::trust_inputs::DEPENDENCY_INPUTS);
         for adapter in config.deps.values() {
             if let Some(lock) = &adapter.lock
+                && adapter.strategy != DependencyStrategy::Skip
                 && adapter.dir.is_none()
             {
                 exec_inputs.insert(lock);
@@ -206,9 +212,10 @@ impl Recipe {
                 ));
             }
             exec_paths.extend(crate::trust_inputs::extend(path, &mut inputs)?);
-            for adapter in config.deps.values().filter(|adapter| adapter.dir.is_some()) {
+            for (key, adapter) in &config.deps {
                 exec_paths.extend(crate::trust_inputs::extend_dependency_dir(
                     path,
+                    key,
                     adapter,
                     &mut inputs,
                 )?);
@@ -389,6 +396,23 @@ fn record(repo: &Repo, path: PathBuf, id: String, base_ref: String) -> Workspace
     }
 }
 
+// Git may list a worktree by an alias such as /tmp after its directory vanishes.
+pub(crate) fn canonical_worktree_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            return if ancestor == path {
+                canonical
+            } else {
+                canonical.join(
+                    path.strip_prefix(ancestor)
+                        .expect("ancestor is a path prefix"),
+                )
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
 fn workspace_path(path: Option<&Path>) -> WtResult<PathBuf> {
     match path_or_cwd(path) {
         Err(wt_core::WtError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -419,8 +443,8 @@ pub(crate) fn locate(path: Option<&Path>) -> WtResult<(Repo, WorkspaceRecord)> {
     Ok((repo, record))
 }
 
-fn make_state(repo: &Repo, record: &WorkspaceRecord) -> WtResult<WorkspaceStateFile> {
-    let ports = wt_store::get_ports(&repo.store, &record.id)?;
+fn make_state(store: &Store, record: &WorkspaceRecord) -> WtResult<WorkspaceStateFile> {
+    let ports = wt_store::get_ports(store, &record.id)?;
     Ok(WorkspaceStateFile {
         id: record.id.clone(),
         path: record.path.clone(),
@@ -441,7 +465,7 @@ fn make_state(repo: &Repo, record: &WorkspaceRecord) -> WtResult<WorkspaceStateF
 }
 
 fn persist(
-    repo: &Repo,
+    store: &Store,
     record: &mut WorkspaceRecord,
     state: &mut WorkspaceStateFile,
 ) -> WtResult<()> {
@@ -449,7 +473,7 @@ fn persist(
     record.deps = state.deps;
     record.updated_at = now();
     state.updated_at = record.updated_at;
-    repo.store.upsert_workspace(record)?;
+    store.upsert_workspace(record)?;
     state.services.clear();
     wt_store::write_state_file(&record.path, state)
 }
@@ -536,16 +560,29 @@ pub fn open(args: &Open) -> WtResult<OpenOutput> {
         repo.store.upsert_workspace(&record)?;
         record
     };
-    let source_recipe = Recipe::load(&repo, &wt_sys::repo_root(&cwd)?)?;
-    let sparse_dirs: Vec<String> = if !args.sparse.is_empty() {
-        args.sparse.clone()
-    } else {
-        source_recipe.config.git.sparse.clone()
+    let sparse_dirs = match repo.store.get_workspace_sparse(&record.id)? {
+        Some(sparse) => sparse,
+        None => {
+            let sparse = if args.sparse.is_empty() {
+                Recipe::load(&repo, &wt_sys::repo_root(&cwd)?)?
+                    .config
+                    .git
+                    .sparse
+            } else {
+                args.sparse.clone()
+            };
+            wt_sys::validate_sparse_dirs(&sparse)?;
+            repo.store.set_workspace_sparse(&record.id, Some(&sparse))?;
+            sparse
+        }
     };
-    wt_sys::validate_sparse_dirs(&sparse_dirs)?;
     if !wt_sys::worktree_list_porcelain(&repo.root)?
         .iter()
-        .any(|entry| entry.path == record.path && !entry.prunable)
+        .any(|entry| {
+            !entry.prunable
+                && (entry.path == record.path
+                    || canonical_worktree_path(&entry.path) == record.path)
+        })
     {
         wt_sys::ensure_info_exclude(&repo.common, &[".env.wt", ".wt/"])?;
         wt_sys::worktree_add_sparse(
@@ -561,11 +598,21 @@ pub fn open(args: &Open) -> WtResult<OpenOutput> {
         repo.store.mark_owned_branch(&record.id, branch)?;
     }
     drop(lock);
-    adopt(Some(&record.path), Some(Duration::from_secs(120)), false)
+    adopt(
+        Some(&record.path),
+        Some(Duration::from_secs(120)),
+        false,
+        false,
+    )
 }
 
-pub fn adopt(path: Option<&Path>, wait: Option<Duration>, from_hook: bool) -> WtResult<OpenOutput> {
-    let root = wt_sys::repo_root(&path_or_cwd(path)?)?.canonicalize()?;
+pub fn adopt(
+    path: Option<&Path>,
+    wait: Option<Duration>,
+    force: bool,
+    from_hook: bool,
+) -> WtResult<OpenOutput> {
+    let root = wt_sys::repo_root(&workspace_path(path)?)?.canonicalize()?;
     let repo = Repo::discover(&root)?;
     if !from_hook {
         crate::admin::reconcile_lazy(&repo);
@@ -578,6 +625,25 @@ pub fn adopt(path: Option<&Path>, wait: Option<Duration>, from_hook: bool) -> Wt
     };
     check_runtime_paths(&root)?;
     wt_sys::ensure_info_exclude(&repo.common, &[".env.wt", ".wt/"])?;
+    let (provision_lock, lock) = match ProvisionLock::try_acquire(&root)? {
+        Some(provision_lock) => (provision_lock, lock),
+        None if force => {
+            drop(lock);
+            let provision_lock = ProvisionLock::wait_timeout(
+                &root,
+                wait.unwrap_or_else(|| Duration::from_secs(crate::default_timeout())),
+            )?;
+            (provision_lock, repo.lock()?)
+        }
+        None => {
+            drop(lock);
+            let record = repo
+                .store
+                .find_by_path(&root)?
+                .ok_or_else(|| error(ErrorCode::ProvisionTimeout, "Workspace is being adopted"))?;
+            return adoption_state(&repo.store, &record, wait);
+        }
+    };
     let mut record = match repo.store.find_by_path(&root)? {
         Some(record) => record,
         None => record(
@@ -587,17 +653,30 @@ pub fn adopt(path: Option<&Path>, wait: Option<Duration>, from_hook: bool) -> Wt
             git(&root, &["rev-parse", "HEAD"])?,
         ),
     };
+    if let Some(lease) = repo.store.get_worker_lease(&record.id)? {
+        if record.status == ProvisionStatus::Provisioning {
+            if worker_alive(&lease) {
+                drop(provision_lock);
+                drop(lock);
+                return adoption_state(&repo.store, &record, wait);
+            }
+            fail_worker(&repo.store, &mut record, dead_worker_error())?;
+        } else {
+            repo.store.clear_worker_lease(&record.id)?;
+        }
+    }
     record.branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let recipe = Recipe::load(&repo, &root)?;
     if let Err(err) = recipe.check(&repo) {
-        let mut state = make_state(&repo, &record)?;
+        let mut state = make_state(&repo.store, &record)?;
         state.status = ProvisionStatus::BlockedTrust;
         state.last_error = Some(err.to_structured());
-        persist(&repo, &mut record, &mut state)?;
+        persist(&repo.store, &mut record, &mut state)?;
         return if from_hook { output(state) } else { Err(err) };
     }
     let previous = wt_store::read_state_file(&root)?;
     let digest_matches = !from_hook
+        && !force
         && record.status == ProvisionStatus::Ready
         && !provision_inputs_changed(&root)
         && repo.store.provision_digest(&record.id)?.as_deref() == Some(&recipe.digest(&root)?);
@@ -607,65 +686,159 @@ pub fn adopt(path: Option<&Path>, wait: Option<Duration>, from_hook: bool) -> Wt
         let mut state = state.clone();
         if state.branch != record.branch {
             state.branch.clone_from(&record.branch);
-            persist(&repo, &mut record, &mut state)?;
+            persist(&repo.store, &mut record, &mut state)?;
         }
         return output(state);
     }
-    if let Some(_provision) = ProvisionLock::try_acquire(&root)? {
-        repo.store.upsert_workspace(&record)?;
-        let mut requested = recipe.config.ports.clone();
-        for (name, service) in &recipe.config.services {
-            if service.preferred_port.is_some() || service.port_env.is_some() {
-                requested
-                    .entry(name.clone())
-                    .or_insert(service.preferred_port.unwrap_or(0));
-            }
+    repo.store.upsert_workspace(&record)?;
+    let mut requested = recipe.config.ports.clone();
+    for (name, service) in &recipe.config.services {
+        if service.preferred_port.is_some() || service.port_env.is_some() {
+            requested
+                .entry(name.clone())
+                .or_insert(service.preferred_port.unwrap_or(0));
         }
-        let mut state = make_state(&repo, &record)?;
-        if let Err(err) = wt_store::allocate_ports(&repo.store, &record.id, &requested) {
-            state.status = ProvisionStatus::BlockedPort;
-            state.last_error = Some(err.to_structured());
-            persist(&repo, &mut record, &mut state)?;
-            return Err(err);
-        }
-        if recipe.config.compose.is_some() {
-            record.compose_project = Some(wt_sys::compose_project_name(
-                &repo.root.file_name().unwrap_or_default().to_string_lossy(),
-                &record.id,
-            ));
-        }
-        state = make_state(&repo, &record)?;
-        let cache_env = wt_sys::prepare_build_cache_env(&repo.id(), &recipe.config.cache, None)?;
-        wt_store::write_env_files_with_extra(
-            &root,
-            &state.ports,
-            record.compose_project.as_deref(),
-            &cache_env,
-        )?;
-        if root != repo.root {
-            wt_sys::configure_worktree_git(
-                &root,
-                recipe.config.git.fsmonitor,
-                &recipe.config.git.sparse,
-            )?;
-            clone_fast_env(&repo.root, &root, &recipe.patterns)?;
-        }
-        state.status = ProvisionStatus::Provisioning;
-        state.deps = DepsState::Provisioning;
-        persist(&repo, &mut record, &mut state)?;
-        wt_exec::spawn_detached_worker(
-            &std::env::current_exe()?,
-            &["_provision".into(), root.to_string_lossy().into_owned()],
-            &root.join(".wt/provision.log"),
-        )?;
     }
+    let mut state = make_state(&repo.store, &record)?;
+    if let Err(err) = wt_store::allocate_ports(&repo.store, &record.id, &requested) {
+        state.status = ProvisionStatus::BlockedPort;
+        state.last_error = Some(err.to_structured());
+        persist(&repo.store, &mut record, &mut state)?;
+        return Err(err);
+    }
+    if let Some(compose) = &recipe.config.compose {
+        record.compose_project = Some(wt_sys::resolve_compose_project(
+            compose,
+            &repo.root.file_name().unwrap_or_default().to_string_lossy(),
+            &record.id,
+        ));
+    }
+    state = make_state(&repo.store, &record)?;
+    let cache_env = wt_sys::prepare_build_cache_env(&repo.id(), &recipe.config.cache, None)?;
+    wt_store::write_env_files_with_extra(
+        &root,
+        &state.ports,
+        record.compose_project.as_deref(),
+        &cache_env,
+    )?;
+    if root != repo.root {
+        let sparse = repo
+            .store
+            .get_workspace_sparse(&record.id)?
+            .unwrap_or(recipe.config.git.sparse);
+        wt_sys::configure_worktree_git(&root, recipe.config.git.fsmonitor, &sparse)?;
+        clone_fast_env(&repo.root, &root, &recipe.patterns)?;
+    }
+    state.status = ProvisionStatus::Provisioning;
+    state.deps = DepsState::Provisioning;
+    persist(&repo.store, &mut record, &mut state)?;
+    if let Err(err) = spawn_worker(&repo.store, &record) {
+        fail_worker(&repo.store, &mut record, err.to_structured())?;
+        return Err(err);
+    }
+    drop(provision_lock);
     drop(lock);
+    adoption_state(&repo.store, &record, wait)
+}
+
+fn adoption_state(
+    store: &Store,
+    record: &WorkspaceRecord,
+    wait: Option<Duration>,
+) -> WtResult<OpenOutput> {
     let state = match wait {
-        Some(timeout) => wait_for_state(&root, timeout)?,
-        None => wt_store::read_state_file(&root)?,
+        Some(timeout) => wait_for_state(store, record, timeout)?,
+        None => wt_store::read_state_file(&record.path)?,
     }
-    .unwrap_or(make_state(&repo, &record)?);
+    .unwrap_or(make_state(store, record)?);
     output(state)
+}
+
+fn spawn_worker(store: &Store, record: &WorkspaceRecord) -> WtResult<()> {
+    let boot_id = wt_exec::current_boot_id();
+    if boot_id.is_empty() {
+        return Err(error(
+            ErrorCode::Internal,
+            "Could not read the system boot identity",
+        ));
+    }
+    let pid = wt_exec::spawn_detached_worker(
+        &std::env::current_exe()?,
+        &[
+            "_provision".into(),
+            record.path.to_string_lossy().into_owned(),
+        ],
+        &record.path.join(".wt/provision.log"),
+    )?;
+    let started_at_us = wt_exec::process_start_time_us(pid).ok_or_else(|| {
+        error(
+            ErrorCode::Internal,
+            "Could not identify provisioning worker",
+        )
+    })?;
+    store.set_worker_lease(&WorkerLease {
+        workspace_id: record.id.clone(),
+        generation: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64,
+        pid,
+        pgid: pid as i32,
+        started_at_us,
+        boot_id,
+    })
+}
+
+fn worker_alive(lease: &WorkerLease) -> bool {
+    wt_exec::verify_process_identity(&ProcessIdentity {
+        pid: lease.pid,
+        pgid: lease.pgid,
+        started_at_us: lease.started_at_us,
+        boot_id: lease.boot_id.clone(),
+    })
+}
+
+fn dead_worker_error() -> StructuredError {
+    StructuredError::new(
+        ErrorCode::ProvisionTimeout,
+        "Provisioning worker exited before completion",
+    )
+    .with_fix("Run wt adopt --wait to reprovision the workspace")
+}
+
+fn fail_worker(
+    store: &Store,
+    record: &mut WorkspaceRecord,
+    diagnostic: StructuredError,
+) -> WtResult<WorkspaceStateFile> {
+    let mut state = wt_store::read_state_file(&record.path)?.unwrap_or(make_state(store, record)?);
+    state.status = ProvisionStatus::Failed;
+    state.deps = DepsState::Failed;
+    state.last_error = Some(diagnostic);
+    persist(store, record, &mut state)?;
+    store.clear_worker_lease(&record.id)?;
+    Ok(state)
+}
+
+fn recover_dead_worker(
+    store: &Store,
+    record: &WorkspaceRecord,
+) -> WtResult<Option<WorkspaceStateFile>> {
+    if let Some(lease) = store.get_worker_lease(&record.id)?
+        && !worker_alive(&lease)
+        && let Some(_lock) = ProvisionLock::try_acquire(&record.path)?
+        && let Some(mut current) = store.get_workspace(&record.id)?
+        && store.get_worker_lease(&record.id)?.as_ref() == Some(&lease)
+    {
+        if let Some(state) = wt_store::read_state_file(&record.path)?
+            && state.status != ProvisionStatus::Provisioning
+        {
+            store.clear_worker_lease(&record.id)?;
+            return Ok(Some(state));
+        }
+        return fail_worker(store, &mut current, dead_worker_error()).map(Some);
+    }
+    Ok(None)
 }
 
 fn fast_env_pattern(pattern: &str) -> bool {
@@ -765,7 +938,7 @@ pub fn hook_adopt_worker(path: &Path) -> WtResult<()> {
                 .is_some_and(|gitdir| dir.join(gitdir).join("commondir").is_file())
         });
     if linked {
-        adopt(Some(&path), None, true)?;
+        adopt(Some(&path), None, false, true)?;
     }
     Ok(())
 }
@@ -809,28 +982,28 @@ pub fn hook_adopt(path: Option<&Path>) -> WtResult<()> {
     Ok(())
 }
 
-fn wait_for_state(path: &Path, timeout: Duration) -> WtResult<Option<WorkspaceStateFile>> {
+fn wait_for_state(
+    store: &Store,
+    record: &WorkspaceRecord,
+    timeout: Duration,
+) -> WtResult<Option<WorkspaceStateFile>> {
     let start = Instant::now();
     loop {
-        let state = wt_store::read_state_file(path)?;
+        let state = wt_store::read_state_file(&record.path)?;
         if !state
             .as_ref()
             .is_some_and(|state| state.status == ProvisionStatus::Provisioning)
         {
             return Ok(state);
         }
+        if let Some(state) = recover_dead_worker(store, record)? {
+            return Ok(Some(state));
+        }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Ok(state);
         }
-        match ProvisionLock::wait_timeout(path, remaining) {
-            Ok(lock) => drop(lock),
-            Err(err) if err.to_structured().code == ErrorCode::ProvisionTimeout => {
-                return wt_store::read_state_file(path);
-            }
-            Err(err) => return Err(err),
-        }
-        thread::sleep(remaining.min(Duration::from_millis(10)));
+        thread::sleep(remaining.min(Duration::from_millis(20)));
     }
 }
 
@@ -841,8 +1014,14 @@ pub fn provision(path: &Path) -> WtResult<()> {
     let Some(mut record) = repo.store.get_workspace(&record.id)? else {
         return Ok(());
     };
-    let mut state = wt_store::read_state_file(&record.path)?.unwrap_or(make_state(&repo, &record)?);
-    if record.status != ProvisionStatus::Provisioning {
+    let mut state =
+        wt_store::read_state_file(&record.path)?.unwrap_or(make_state(&repo.store, &record)?);
+    if record.status != ProvisionStatus::Provisioning
+        || repo
+            .store
+            .get_worker_lease(&record.id)?
+            .is_some_and(|lease| lease.pid != std::process::id())
+    {
         return Ok(());
     }
     state.services.clear();
@@ -865,7 +1044,8 @@ pub fn provision(path: &Path) -> WtResult<()> {
             state.last_error = Some(diagnostic);
         }
     }
-    persist(&repo, &mut record, &mut state)
+    persist(&repo.store, &mut record, &mut state)?;
+    repo.store.clear_worker_lease(&record.id)
 }
 
 fn provision_recipe(
@@ -895,6 +1075,7 @@ fn provision_recipe(
             .config
             .deps
             .values()
+            .filter(|adapter| adapter.strategy != DependencyStrategy::Skip)
             .filter_map(|adapter| adapter.dir.clone())
             .collect(),
     };
@@ -912,11 +1093,12 @@ fn provision_recipe(
         write_compose_override(path, &repo.common, Path::new(file))?;
     }
     let mut deps = DepsState::Skipped;
-    for (manager, dir) in wt_sys::deps::dependency_targets(path, Some(&recipe.config))? {
-        let adapter = manager.name().and_then(|name| recipe.config.deps.get(name));
-        if adapter.is_some_and(|adapter| adapter.strategy == DependencyStrategy::Skip) {
-            continue;
-        }
+    for target in wt_sys::dependency_targets_with_adapters(path, Some(&recipe.config))? {
+        let wt_sys::deps::DependencyTarget {
+            manager,
+            dir,
+            adapter,
+        } = target;
         recipe.recheck_exec(repo, path)?;
         if let Some(cmd) = adapter.and_then(|adapter| adapter.run.as_deref()) {
             let command = if dir == *path {
@@ -1109,11 +1291,11 @@ fn mark_stale(state: &mut WorkspaceStateFile) {
 }
 
 pub fn run(args: &Run) -> WtResult<Value> {
-    let (repo, mut record) = locate(args.workspace.as_deref())?;
+    let (repo, record) = locate(args.workspace.as_deref())?;
     crate::admin::reconcile_lazy(&repo);
     let timeout = Duration::from_secs(args.wait_timeout);
     let start = Instant::now();
-    if wait_for_state(&record.path, timeout)?
+    if wait_for_state(&repo.store, &record, timeout)?
         .is_some_and(|state| state.status == ProvisionStatus::Provisioning)
     {
         return Err(error(
@@ -1122,6 +1304,10 @@ pub fn run(args: &Run) -> WtResult<Value> {
         ));
     }
     let _lock = ProvisionLock::wait_timeout(&record.path, timeout.saturating_sub(start.elapsed()))?;
+    let mut record = repo
+        .store
+        .get_workspace(&record.id)?
+        .ok_or_else(|| error(ErrorCode::WorkspaceNotFound, "Worktree has been removed"))?;
     let recipe = Recipe::load(&repo, &record.path)?;
     let trust = recipe.check(&repo);
     let mut state = wt_store::read_state_file(&record.path)?;
@@ -1139,14 +1325,14 @@ pub fn run(args: &Run) -> WtResult<Value> {
             || (trust.is_ok() && stored.as_deref() != Some(&recipe.digest(&record.path)?));
         if stale {
             mark_stale(state);
-            persist(&repo, &mut record, state)?;
+            persist(&repo.store, &mut record, state)?;
         }
     }
-    if let Some(diagnostic) = state
-        .and_then(|state| state.last_error)
-        .filter(|diagnostic| diagnostic.msg == STALE_PROVISION)
+    if let Some(state) = state
+        && let Some(diagnostic) = state.last_error
+        && (diagnostic.msg == STALE_PROVISION || state.status == ProvisionStatus::Failed)
     {
-        return Err(wt_core::WtError::structured(diagnostic));
+        return Err(WtError::structured(diagnostic));
     }
     trust?;
     if let Some(name) = &args.service {
@@ -1155,17 +1341,16 @@ pub fn run(args: &Run) -> WtResult<Value> {
             .services
             .get(name)
             .ok_or_else(|| error(ErrorCode::InvalidArgs, "Unknown service"))?;
-        let state = make_state(&repo, &record)?;
-        if let Some(mut service) = repo
+        let state = make_state(&repo.store, &record)?;
+        if let Some(service) = repo
             .store
-            .services(&record.id)?
+            .list_service_ownership(&record.id)?
             .into_iter()
             .find(|service| service.name == *name)
         {
-            service.healthy = service_is_alive(&service);
-            if service.healthy {
+            if service_is_alive(&service) {
                 return Ok(bounded_json(
-                    serde_json::to_value(service)?,
+                    serde_json::to_value(service_state(service, true))?,
                     wt_core::MAX_RUN_PASS_TOKENS,
                     json!({"error": output_limit()}),
                 ));
@@ -1184,19 +1369,32 @@ pub fn run(args: &Run) -> WtResult<Value> {
             (None, _) => String::new(),
         };
         recipe.check_scope(&repo, TrustScope::Exec)?;
-        let service = wt_exec::start_service(ServiceStartOptions {
-            cwd: record.path.clone(),
-            name: name.clone(),
-            cmd: format!("{port_export}{}", config.cmd),
-            health: config
-                .health
-                .as_ref()
-                .map(|health| format!("{port_export}{health}")),
-            ready_timeout: Duration::from_secs(config.ready_timeout_secs.unwrap_or(30)),
-            url: state.urls.get(name).cloned(),
-        })?;
-        if let Err(err) = repo.store.put_service(&record.id, &service) {
-            let _ = stop_service(&service, Duration::from_secs(1));
+        let redactions = recipe.redactions(&record.path)?;
+        let (service, identity) = wt_exec::start_service_with_redactions(
+            ServiceStartOptions {
+                cwd: record.path.clone(),
+                name: name.clone(),
+                cmd: format!("{port_export}{}", config.cmd),
+                health: config
+                    .health
+                    .as_ref()
+                    .map(|health| format!("{port_export}{health}")),
+                ready_timeout: Duration::from_secs(config.ready_timeout_secs.unwrap_or(30)),
+                url: state.urls.get(name).cloned(),
+            },
+            &redactions,
+        )?;
+        let ownership = ServiceOwnership {
+            name: service.name.clone(),
+            pid: identity.pid,
+            pgid: identity.pgid,
+            started_at_us: Some(identity.started_at_us),
+            boot_id: Some(identity.boot_id.clone()),
+            url: service.url.clone(),
+            healthy: service.healthy,
+        };
+        if let Err(err) = repo.store.record_service_ownership(&record.id, &ownership) {
+            let _ = wt_exec::stop_verified_service(&identity);
             return Err(err);
         }
         return Ok(bounded_json(
@@ -1211,12 +1409,21 @@ pub fn run(args: &Run) -> WtResult<Value> {
             "Provide a command after -- or select --service",
         ));
     }
-    let mut cmd = String::new();
-    for arg in &args.cmd {
-        if !cmd.is_empty() {
-            cmd.push(' ');
-        }
-        cmd.push_str(&shell_quote(arg));
+    let mut cmd = args
+        .cmd
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cwd = path_or_cwd(None)?;
+    if cwd != record.path && cwd.starts_with(&record.path) {
+        let cwd = cwd.to_str().ok_or_else(|| {
+            error(
+                ErrorCode::InvalidArgs,
+                "Command working directory must be valid UTF-8",
+            )
+        })?;
+        cmd = format!("cd {} && {cmd}", shell_quote(cwd));
     }
     let run_id = nonce();
     let redactions = recipe.redactions(&record.path)?;
@@ -1306,15 +1513,14 @@ pub fn inspect(args: &Inspect) -> WtResult<Value> {
         Some(state) => state,
         None => {
             let (repo, record) = locate(Some(&path))?;
-            make_state(&repo, &record)?
+            make_state(&repo.store, &record)?
         }
     };
     if let Some(log) = &args.log {
         if !component(log) {
             return Err(error(ErrorCode::InvalidArgs, "Invalid log ID"));
         }
-        let file =
-            ensure_contained_in_repo(&state.path, &PathBuf::from(format!(".wt/logs/{log}.log")))?;
+        let file = state.path.join(format!(".wt/logs/{log}.log"));
         let page = wt_exec::read_log_page(&file, args.cursor, 25)?;
         let mut secrets = wt_exec::load_env_file(&state.path.join(".env.wt"))?
             .into_values()
@@ -1355,26 +1561,23 @@ pub fn inspect(args: &Inspect) -> WtResult<Value> {
             }
         }
     }
+    let common = inspect_common_dir(&state.path)?;
+    let db = common.join("wt/state.sqlite3");
+    let mut active_services = Vec::new();
+    if db.try_exists()? {
+        let store = Store::open(&db)?;
+        if let Some(record) = store.find_by_path(&state.path)? {
+            if state.status == ProvisionStatus::Provisioning
+                && let Some(recovered) = recover_dead_worker(&store, &record)?
+            {
+                state = recovered;
+            }
+            active_services = services(&store, &record.id)?;
+        }
+    }
     if state.status == ProvisionStatus::Ready && provision_inputs_changed(&state.path) {
         mark_stale(&mut state);
     }
-    let common = inspect_common_dir(&state.path)?;
-    let services = Store::open_existing(&common.join("wt/state.sqlite3"))?
-        .map(|store| -> WtResult<_> {
-            let Some(record) = store.find_by_path(&state.path)? else {
-                return Ok(Vec::new());
-            };
-            Ok(store
-                .services(&record.id)?
-                .into_iter()
-                .map(|mut service| {
-                    service.healthy = service_is_alive(&service);
-                    service
-                })
-                .collect())
-        })
-        .transpose()?
-        .unwrap_or_default();
     let mut output = InspectOutput {
         id: state.id,
         cwd: state.path,
@@ -1384,7 +1587,7 @@ pub fn inspect(args: &Inspect) -> WtResult<Value> {
         deps: state.deps,
         ports: state.ports,
         urls: state.urls,
-        services,
+        services: active_services,
         verify: state.verify,
         instructions: state.instructions,
         last_error: state.last_error,
@@ -1422,15 +1625,58 @@ pub fn port_map(repo: &Repo) -> WtResult<BTreeMap<String, BTreeMap<String, u16>>
         .collect()
 }
 
-pub(crate) fn service_is_alive(service: &wt_core::ServiceState) -> bool {
-    wt_exec::is_process_alive(service.pid)
+fn service_identity(service: &ServiceOwnership) -> Option<ProcessIdentity> {
+    Some(ProcessIdentity {
+        pid: service.pid,
+        pgid: service.pgid,
+        started_at_us: service.started_at_us?,
+        boot_id: service.boot_id.clone()?,
+    })
+}
+
+fn legacy_service_is_alive(service: &ServiceOwnership) -> bool {
+    service.started_at_us.is_none()
+        && service.boot_id.is_none()
+        && service.pid > 1
+        && i32::try_from(service.pid) == Ok(service.pgid)
+        && wt_exec::is_process_alive(service.pid)
         && wt_exec::process_pgid(service.pid) == Some(service.pgid)
 }
 
-pub(crate) fn stop_service(service: &wt_core::ServiceState, grace: Duration) -> WtResult<()> {
-    if service_is_alive(service) {
+fn service_is_alive(service: &ServiceOwnership) -> bool {
+    service_identity(service).map_or_else(
+        || legacy_service_is_alive(service),
+        |identity| wt_exec::verify_process_identity(&identity),
+    )
+}
+
+fn service_state(service: ServiceOwnership, alive: bool) -> ServiceState {
+    ServiceState {
+        name: service.name,
+        pid: service.pid,
+        pgid: service.pgid,
+        url: service.url,
+        healthy: service.healthy && alive,
+    }
+}
+
+pub(crate) fn services(store: &Store, id: &str) -> WtResult<Vec<ServiceState>> {
+    Ok(store
+        .list_service_ownership(id)?
+        .into_iter()
+        .map(|service| {
+            let alive = service_is_alive(&service);
+            service_state(service, alive)
+        })
+        .collect())
+}
+
+pub(crate) fn stop_service(service: &ServiceOwnership, grace: Duration) -> WtResult<()> {
+    if let Some(identity) = service_identity(service) {
+        wt_exec::stop_verified_service(&identity)?;
+    } else if legacy_service_is_alive(service) {
         let result = wt_exec::stop_owned_service(service.pid, service.pgid, grace);
-        if service_is_alive(service) {
+        if legacy_service_is_alive(service) {
             result?;
         }
     }

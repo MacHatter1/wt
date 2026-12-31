@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -7,7 +8,10 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use wt_core::{ErrorCode, TrustScope, WorkspaceRecord, WtResult};
+use wt_core::{
+    CachePruneReport, ErrorCode, HookInstallMeta, StructuredError, TrustScope, WorkspaceRecord,
+    WorktreeConfig, WtError, WtResult,
+};
 use wt_exec::ProvisionLock;
 
 use crate::{
@@ -45,14 +49,16 @@ pub fn init(hooks: bool, agents: bool) -> WtResult<Value> {
     if agents {
         let existing = workspace::local_path(&repo.root, "AGENTS.md")?
             .map(fs::read_to_string)
-            .transpose()?
-            .unwrap_or_default();
-        if !existing.lines().any(|line| line == POINTER) {
+            .transpose()?;
+        if !existing
+            .as_deref()
+            .is_some_and(|body| body.lines().any(|line| line == POINTER))
+        {
             let mut file = OpenOptions::new()
                 .append(true)
                 .create(true)
                 .open(repo.root.join("AGENTS.md"))?;
-            if !existing.is_empty() {
+            if existing.is_some() {
                 writeln!(file)?;
             }
             writeln!(file, "{POINTER}")?;
@@ -95,14 +101,13 @@ fn write_dependency_defaults(root: &Path, file: &mut fs::File) -> WtResult<()> {
     Ok(())
 }
 
-fn configured_hooks_dir(repo: &Repo) -> WtResult<Option<PathBuf>> {
+fn configured_hooks_path(repo: &Repo, option: &str) -> WtResult<Option<String>> {
     let configured = git_command(&repo.root)
-        .args(["config", "--path", "--get", "core.hooksPath"])
+        .args(["config", option, "--get", "core.hooksPath"])
         .output()?;
     if configured.status.success() {
-        Ok(Some(PathBuf::from(
-            String::from_utf8_lossy(&configured.stdout).trim_end_matches('\n'),
-        )))
+        let path = String::from_utf8_lossy(&configured.stdout);
+        Ok(Some(path.strip_suffix('\n').unwrap_or(&path).to_owned()))
     } else if configured.status.code() == Some(1) {
         Ok(None)
     } else {
@@ -111,6 +116,10 @@ fn configured_hooks_dir(repo: &Repo) -> WtResult<Option<PathBuf>> {
             "Could not resolve core.hooksPath",
         ))
     }
+}
+
+fn configured_hooks_dir(repo: &Repo) -> WtResult<Option<PathBuf>> {
+    Ok(configured_hooks_path(repo, "--path")?.map(PathBuf::from))
 }
 
 fn hooks_dir(repo: &Repo) -> WtResult<PathBuf> {
@@ -155,21 +164,75 @@ fn set_hooks_dir(repo: &Repo, dir: &Path) -> WtResult<()> {
 
 fn install_hook(repo: &Repo) -> WtResult<()> {
     let configured = configured_hooks_dir(repo)?;
-    let dir = configured
-        .as_ref()
-        .map_or_else(|| repo.common.join("hooks"), |dir| repo.root.join(dir));
-    let dir = resolve_hook_dir(&dir)?;
+    let dir = resolve_hook_dir(
+        &configured
+            .as_ref()
+            .map_or_else(|| repo.common.join("hooks"), |dir| repo.root.join(dir)),
+    )?;
     let wrapper = repo.common.join("wt/hooks");
     let marker = wrapper.join(".wt-original-hooks-path");
+    let meta = repo.store.get_hook_install_meta(&repo.id())?;
     if dir == wrapper && marker.is_file() {
         let original = PathBuf::from(fs::read_to_string(marker)?);
+        if meta.is_none() {
+            let previous = original.to_string_lossy().into_owned();
+            repo.store.set_hook_install_meta(
+                &repo.id(),
+                &HookInstallMeta {
+                    mode: "wrapper".into(),
+                    prev_local_hooks_path: Some(previous.clone()),
+                    prev_effective_hooks_path: Some(previous),
+                    wrapper_dir: Some(wrapper.clone()),
+                    backup_post_checkout: None,
+                },
+            )?;
+        }
         return install_external_hooks(repo, &wrapper, &original);
     }
-    if !dir.starts_with(&repo.common) {
-        if !resolve_hook_dir(&wrapper)?.starts_with(&repo.common) {
+    let external = !dir.starts_with(&repo.common);
+    let path = dir.join("post-checkout");
+    let original = dir.join("post-checkout.wt-original");
+    let existing = if !external && path.symlink_metadata().is_ok_and(|info| info.is_file()) {
+        fs::read_to_string(&path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let managed = existing.lines().any(|line| line == HOOK_MARKER);
+    if !external
+        && !managed
+        && path.symlink_metadata().is_ok()
+        && original.symlink_metadata().is_ok()
+    {
+        return Err(error(
+            ErrorCode::InvalidArgs,
+            "Existing post-checkout.wt-original prevents installing the hook",
+        ));
+    }
+    if meta.is_none() {
+        repo.store.set_hook_install_meta(
+            &repo.id(),
+            &HookInstallMeta {
+                mode: if external { "wrapper" } else { "direct" }.into(),
+                prev_local_hooks_path: configured_hooks_path(repo, "--local")?,
+                prev_effective_hooks_path: configured
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                wrapper_dir: external.then(|| wrapper.clone()),
+                backup_post_checkout: (!external
+                    && if managed {
+                        original.symlink_metadata().is_ok()
+                    } else {
+                        path.symlink_metadata().is_ok()
+                    })
+                .then(|| original.clone()),
+            },
+        )?;
+    }
+    if external {
+        if resolve_hook_dir(&wrapper)? != wrapper {
             return Err(error(
                 ErrorCode::PathEscape,
-                "Wrapper hooks directory escapes Git's common directory",
+                "Unsafe wrapper hooks directory",
             ));
         }
         install_external_hooks(
@@ -182,18 +245,10 @@ fn install_hook(repo: &Repo) -> WtResult<()> {
         return set_hooks_dir(repo, &wrapper);
     }
     fs::create_dir_all(&dir)?;
-    // Git resolves a relative core.hooksPath from each checkout. Store the shared
-    // location so freshly created linked worktrees can find the installed hook.
+    // Relative hooks paths are evaluated in each checkout.
     if configured.is_some_and(|path| path.is_relative()) {
         set_hooks_dir(repo, &dir)?;
     }
-    let path = dir.join("post-checkout");
-    let original = dir.join("post-checkout.wt-original");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|line| line == HOOK_VERSION) {
-        return Ok(());
-    }
-    let managed = existing.lines().any(|line| line == HOOK_MARKER);
     let adopt = hook_adoption()?;
     let script = format!(
         r#"#!/bin/sh
@@ -223,12 +278,6 @@ fi
         file.write_all(script.as_bytes())?;
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
         if !managed && path.symlink_metadata().is_ok() {
-            if original.symlink_metadata().is_ok() {
-                return Err(error(
-                    ErrorCode::InvalidArgs,
-                    "Existing post-checkout.wt-original prevents installing the hook",
-                ));
-            }
             fs::rename(&path, &original)?;
             if let Err(err) = fs::rename(&temp, &path) {
                 let _ = fs::rename(&original, &path);
@@ -408,6 +457,137 @@ fi
     Ok(())
 }
 
+pub fn deinit(hooks: bool, agents: bool) -> WtResult<Value> {
+    let repo = Repo::discover(&path_or_cwd(None)?)?;
+    let _lock = repo.lock()?;
+    let mut removed_hooks = false;
+    if hooks && let Some(meta) = repo.store.get_hook_install_meta(&repo.id())? {
+        uninstall_hook(&repo, &meta)?;
+        repo.store.clear_hook_install_meta(&repo.id())?;
+        removed_hooks = true;
+    }
+    let removed_agents = agents && remove_agent_pointer(&repo.root)?;
+    Ok(json!({ "hooks": removed_hooks, "agents": removed_agents }))
+}
+
+fn uninstall_hook(repo: &Repo, meta: &HookInstallMeta) -> WtResult<()> {
+    if let Some(wrapper) = &meta.wrapper_dir {
+        if wrapper != &repo.common.join("wt/hooks") || resolve_hook_dir(wrapper)? != *wrapper {
+            return Err(error(
+                ErrorCode::PathEscape,
+                "Unsafe wrapper hooks directory",
+            ));
+        }
+        match fs::read_dir(wrapper) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file()
+                        && (entry.file_name() == ".wt-original-hooks-path"
+                            || fs::read_to_string(entry.path()).is_ok_and(|body| {
+                                body.lines()
+                                    .any(|line| line == "# wt managed hook" || line == HOOK_MARKER)
+                            }))
+                    {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+                match fs::remove_dir(wrapper) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::DirectoryNotEmpty => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        let dir = meta
+            .prev_effective_hooks_path
+            .as_ref()
+            .map_or_else(|| repo.common.join("hooks"), |path| repo.root.join(path));
+        let dir = resolve_hook_dir(&dir)?;
+        if !dir.starts_with(&repo.common) {
+            return Err(error(
+                ErrorCode::PathEscape,
+                "Hook directory escapes Git's common directory",
+            ));
+        }
+        let path = dir.join("post-checkout");
+        let managed = path.symlink_metadata().is_ok_and(|info| info.is_file())
+            && fs::read_to_string(&path)
+                .is_ok_and(|body| body.lines().any(|line| line == HOOK_MARKER));
+        if let Some(backup) = &meta.backup_post_checkout {
+            if backup != &dir.join("post-checkout.wt-original") {
+                return Err(error(
+                    ErrorCode::PathEscape,
+                    "Unsafe post-checkout backup path",
+                ));
+            }
+            if backup.symlink_metadata().is_ok() {
+                if !managed && path.symlink_metadata().is_ok() {
+                    return Err(error(
+                        ErrorCode::InvalidArgs,
+                        "post-checkout was replaced after wt init",
+                    ));
+                }
+                fs::rename(backup, &path)?;
+            } else if managed {
+                return Err(error(
+                    ErrorCode::InvalidArgs,
+                    "Missing original post-checkout backup",
+                ));
+            }
+        } else if managed {
+            fs::remove_file(path)?;
+        }
+    }
+    if let Some(path) = &meta.prev_local_hooks_path {
+        set_hooks_dir(repo, Path::new(path))?;
+    } else {
+        let output = git_command(&repo.root)
+            .args(["config", "--local", "--unset-all", "core.hooksPath"])
+            .output()?;
+        if !output.status.success() && output.status.code() != Some(5) {
+            return Err(error(
+                ErrorCode::GitFailed,
+                "Could not unset local core.hooksPath",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_agent_pointer(root: &Path) -> WtResult<bool> {
+    let Some(path) = workspace::local_path(root, "AGENTS.md")? else {
+        return Ok(false);
+    };
+    let body = fs::read_to_string(&path)?;
+    let Some((offset, end)) = body.match_indices(POINTER).find_map(|(offset, _)| {
+        let end = offset + POINTER.len();
+        let before = &body[..offset];
+        let after = &body[end..];
+        ((before.is_empty() || before.ends_with('\n'))
+            && (after.is_empty() || after.starts_with('\n')))
+        .then_some((offset, end + usize::from(after.starts_with('\n'))))
+    }) else {
+        return Ok(false);
+    };
+    if offset == 0 && end == body.len() {
+        fs::remove_file(path)?;
+    } else {
+        let start = if offset > 0 && end == body.len() {
+            offset - 1
+        } else {
+            offset
+        };
+        let mut body = body;
+        body.replace_range(start..end, "");
+        wt_store::atomic_write(&path, body.as_bytes())?;
+    }
+    Ok(true)
+}
+
 pub fn trust(secrets: bool, exec: bool) -> WtResult<Value> {
     if !secrets && !exec {
         return Err(error(
@@ -442,27 +622,137 @@ pub fn trust(secrets: bool, exec: bool) -> WtResult<Value> {
     Ok(json!({ "granted": scopes }))
 }
 
+pub fn untrust(secrets: bool, exec: bool, all: bool) -> WtResult<Value> {
+    let path = wt_sys::repo_root(&path_or_cwd(None)?)?.canonicalize()?;
+    let repo = Repo::discover(&path)?;
+    let _lock = repo.lock()?;
+    let revoked = match (secrets || all, exec || all) {
+        (true, true) => repo.store.untrust(&path.to_string_lossy(), None)?,
+        (true, false) => repo
+            .store
+            .untrust(&path.to_string_lossy(), Some(TrustScope::Secrets))?,
+        (false, true) => repo
+            .store
+            .untrust(&path.to_string_lossy(), Some(TrustScope::Exec))?,
+        (false, false) => {
+            return Err(error(
+                ErrorCode::InvalidArgs,
+                "Select --secrets, --exec, or --all",
+            ));
+        }
+    };
+    Ok(json!({ "revoked": revoked }))
+}
+
+pub fn list() -> WtResult<Value> {
+    let repo = Repo::discover(&path_or_cwd(None)?)?;
+    let records = repo
+        .store
+        .list_workspaces_for_repo(&repo.id())?
+        .into_iter()
+        .map(|record| (record.path.clone(), record))
+        .collect::<BTreeMap<_, _>>();
+    let rows = wt_sys::worktree_list_porcelain(&repo.root)?.into_iter().map(|entry| {
+        let record = records.get(&entry.path)
+            .or_else(|| records.get(&workspace::canonical_worktree_path(&entry.path)));
+        let path = record.map_or(entry.path.as_path(), |record| record.path.as_path());
+        let (ports, services) = if let Some(record) = record {
+            (wt_store::get_ports(&repo.store, &record.id)?, workspace::services(&repo.store, &record.id)?)
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
+        Ok(json!({
+            "id": record.map(|record| &record.id),
+            "path": path.to_string_lossy(),
+            "branch": entry.branch.as_deref().map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch)),
+            "status": record.map(|record| record.status),
+            "deps": record.map(|record| record.deps),
+            "ports": ports,
+            "services": services,
+            "locked": entry.locked,
+        }))
+    }).collect::<WtResult<Vec<_>>>()?;
+    Ok(json!(rows))
+}
+
+pub fn list_human(rows: &Value) -> Value {
+    let summary = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let id = row["id"].as_str().unwrap_or("-");
+            let branch = row["branch"].as_str().unwrap_or("(detached)");
+            let status = row["status"].as_str().unwrap_or("unmanaged");
+            let deps = row["deps"].as_str().unwrap_or("-");
+            let path = row["path"].as_str().unwrap_or_default();
+            let locked = if row["locked"] == true {
+                " [locked]"
+            } else {
+                ""
+            };
+            let ports = row["ports"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, port)| format!("{name}={port}"))
+                .collect::<Vec<_>>();
+            let services = row["services"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|service| {
+                    let name = service["name"].as_str().unwrap_or_default();
+                    if service["healthy"] == true {
+                        format!("{name}=healthy")
+                    } else {
+                        format!("{name}=unhealthy")
+                    }
+                })
+                .collect::<Vec<_>>();
+            format!(
+                "{id}  {branch}  {status} ({deps})  {path}{locked}{}{}",
+                if ports.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ports {}", ports.join(", "))
+                },
+                if services.is_empty() {
+                    String::new()
+                } else {
+                    format!("  services {}", services.join(", "))
+                },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Value::String(summary)
+}
+
 pub fn finish(args: &Finish) -> WtResult<Value> {
     if args.land == args.discard
-        || (args.land && (args.force || args.delete_volumes))
+        || (args.land && args.delete_volumes)
         || (args.discard && args.branch.is_some())
     {
         return Err(error(
             ErrorCode::InvalidArgs,
-            "Select --land [--branch NAME] or --discard [--force] [--delete-volumes]",
+            "Select --land [--branch NAME] or --discard [--delete-volumes], with optional --force",
         ));
     }
     let (repo, record) = workspace::locate(args.workspace.as_deref())?;
-    reconcile_lazy(&repo);
     if record.path == repo.root {
         return Err(error(
             ErrorCode::InvalidArgs,
             "Cannot remove the main checkout",
         ));
     }
-    let _repo_lock = repo.lock()?;
     let _provision = ProvisionLock::wait_timeout(&record.path, Duration::from_secs(120))?;
     let path = &record.path;
+    let record = repo
+        .store
+        .get_workspace(&record.id)?
+        .ok_or_else(|| error(ErrorCode::WorkspaceNotFound, "Worktree has been removed"))?;
+    ensure_unlocked(&repo, path)?;
     let current_branch = git(path, &["symbolic-ref", "--short", "--quiet", "HEAD"]).ok();
     let owned_branch = repo.store.owned_branch(&record.id)?;
     let owns_current = owned_branch.is_some() && owned_branch == current_branch;
@@ -483,12 +773,7 @@ pub fn finish(args: &Finish) -> WtResult<Value> {
     if recipe.teardown.is_some() {
         recipe.check_scope(&repo, TrustScope::Exec)?;
     }
-    let mut archive = None;
-    let mut landed = None;
-    if args.discard {
-        wt_sys::archive_branch_ref(&repo.root, &head, &record.id)?;
-        archive = Some(format!("refs/wt/archive/{}", record.id));
-    } else {
+    let landed = if args.land {
         let branch = args
             .branch
             .as_ref()
@@ -503,16 +788,19 @@ pub fn finish(args: &Finish) -> WtResult<Value> {
             return Err(error(ErrorCode::InvalidArgs, "Invalid branch name"));
         }
         let target = format!("refs/heads/{branch}");
-        if Some(branch) != current_branch.as_ref()
-            && git(&repo.root, &["rev-parse", "--verify", &target])
-                .as_deref()
-                .ok()
-                != Some(head.as_str())
+        git(&repo.root, &["check-ref-format", &target])?;
+        if git(&repo.root, &["rev-parse", "--verify", &target])
+            .is_ok_and(|existing| existing != head)
         {
-            git(&repo.root, &["branch", "--", branch, &head])?;
+            return Err(error(
+                ErrorCode::InvalidArgs,
+                "Land branch already points to a different commit",
+            ));
         }
-        landed = Some(branch.clone());
-    }
+        Some(branch)
+    } else {
+        None
+    };
     let current = Recipe::load(&repo, path)?;
     if current.hash(TrustScope::Exec) != recipe.hash(TrustScope::Exec) {
         return Err(error(
@@ -531,26 +819,104 @@ pub fn finish(args: &Finish) -> WtResult<Value> {
         )?;
     }
     stop_runtime(&repo, &record, args.delete_volumes)?;
+    let _repo_lock = repo.lock()?;
+    ensure_unlocked(&repo, path)?;
+    let final_head = git(path, &["rev-parse", "HEAD"])?;
     if !args.force {
         ensure_clean(path)?;
-        if git(path, &["rev-parse", "HEAD"])? != head {
+        if final_head != head {
             return Err(error(
                 ErrorCode::UnpushedCommits,
                 "HEAD changed during teardown",
             ));
         }
     }
-    // Git considers ignored runtime artifacts to be data that requires --force.
-    // The safety check above has already rejected tracked and nonignored changes.
+    let archive = if args.discard {
+        wt_sys::archive_branch_ref(&repo.root, &final_head, &record.id)?;
+        Some(format!("refs/wt/archive/{}", record.id))
+    } else {
+        let branch = landed.expect("land branch was validated");
+        let target = format!("refs/heads/{branch}");
+        if git(&repo.root, &["rev-parse", "--verify", &target])
+            .as_deref()
+            .ok()
+            != Some(final_head.as_str())
+        {
+            git(&repo.root, &["branch", "--", branch, &final_head])?;
+        }
+        None
+    };
+    let delete_branch = current_branch.as_deref().filter(|branch| {
+        args.discard
+            && owns_current
+            && git(path, &["symbolic-ref", "--short", "--quiet", "HEAD"])
+                .as_deref()
+                .ok()
+                == Some(*branch)
+    });
     wt_sys::worktree_remove(&repo.root, path, true)?;
-    if let Some(branch) = current_branch.filter(|_| args.discard && owns_current) {
-        wt_sys::delete_branch(&repo.root, &branch, true)?;
+    if let Some(branch) = delete_branch {
+        wt_sys::delete_branch(&repo.root, branch, true)?;
     }
     release(&repo, &record)?;
     Ok(json!({ "id": record.id, "archive": archive, "branch": landed }))
 }
 
+fn ensure_unlocked(repo: &Repo, path: &Path) -> WtResult<()> {
+    if wt_sys::worktree_list_porcelain(&repo.root)?
+        .iter()
+        .any(|entry| entry.locked && matches_worktree(entry, path))
+    {
+        return Err(error(
+            ErrorCode::InvalidArgs,
+            "Worktree is locked. Run git worktree unlock before finishing.",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_clean(path: &Path) -> WtResult<()> {
+    let mut dirty_submodules = wt_sys::has_dirty_submodules(path)?;
+    let mut ignored = wt_sys::list_ignored_untracked_files(path)?;
+    if path.join(".gitmodules").is_file() {
+        // Git's status treats submodules as single entries and omits their ignored files.
+        let submodules = git(
+            path,
+            &[
+                "submodule",
+                "foreach",
+                "--quiet",
+                "--recursive",
+                "printf '%s\\0' \"$displaypath\"",
+            ],
+        )?;
+        for submodule in submodules.split('\0').filter(|name| !name.is_empty()) {
+            let dir = wt_core::config::ensure_contained_in_repo(path, Path::new(submodule))?;
+            dirty_submodules |= wt_sys::has_dirty_submodules(&dir)?;
+            ignored.extend(
+                wt_sys::list_ignored_untracked_files(&dir)?
+                    .into_iter()
+                    .map(|name| format!("{submodule}/{name}")),
+            );
+        }
+    }
+    ignored.retain(|name| !disposable(name));
+    if dirty_submodules || !ignored.is_empty() {
+        let mut reasons = Vec::new();
+        if dirty_submodules {
+            reasons.push("Worktree has dirty submodules".to_owned());
+        }
+        if !ignored.is_empty() {
+            reasons.push(format!("Ignored untracked paths: {}", ignored.join(", ")));
+        }
+        return Err(WtError::structured(
+            StructuredError::new(
+                ErrorCode::DirtyWorktree,
+                format!("{}. Use --force to remove anyway.", reasons.join(". ")),
+            )
+            .with_keys(ignored),
+        ));
+    }
     let tracked = git(path, &["status", "--porcelain=v1", "-uno"])?;
     let untracked = git(
         path,
@@ -572,8 +938,18 @@ fn ensure_clean(path: &Path) -> WtResult<()> {
     Ok(())
 }
 
+fn disposable(name: &str) -> bool {
+    name == ".env.wt"
+        || name.starts_with(".wt/")
+        || name.rsplit('/').next() == Some(".DS_Store")
+        || name.rsplit_once('/').is_some_and(|(dirs, _)| {
+            dirs.split('/')
+                .any(|dir| matches!(dir, "node_modules" | ".venv" | "target"))
+        })
+}
+
 fn stop_runtime(repo: &Repo, record: &WorkspaceRecord, delete_volumes: bool) -> WtResult<()> {
-    for service in repo.store.services(&record.id)? {
+    for service in repo.store.list_service_ownership(&record.id)? {
         workspace::stop_service(&service, Duration::from_secs(2))?;
         repo.store.delete_service(&record.id, &service.name)?;
     }
@@ -601,13 +977,13 @@ pub(crate) fn reconcile_lazy(repo: &Repo) {
         let entries = wt_sys::worktree_list_porcelain(&repo.root)?;
         let mut workspaces = 0;
         let mut service_budget = 16;
-        for record in repo.store.list_workspaces()?.into_iter().filter(|record| {
-            !record.path.is_dir()
-                || !entries
-                    .iter()
-                    .any(|entry| entry.path == record.path && !entry.prunable)
-        }) {
-            let services = repo.store.services(&record.id)?;
+        for record in repo
+            .store
+            .list_workspaces_for_repo(&repo.id())?
+            .into_iter()
+            .filter(|record| is_stale(record, &entries))
+        {
+            let services = repo.store.list_service_ownership(&record.id)?;
             if record.compose_project.is_some()
                 && services.is_empty()
                 && wt_store::get_ports(&repo.store, &record.id)?.is_empty()
@@ -639,34 +1015,59 @@ pub fn gc(apply: bool) -> WtResult<Value> {
     reconcile(&repo, apply)
 }
 
-pub(crate) fn reconcile(repo: &Repo, apply: bool) -> WtResult<Value> {
-    let _lock = repo.lock()?;
+fn matches_worktree(entry: &wt_sys::GitWorktreeEntry, path: &Path) -> bool {
+    entry.path == path || workspace::canonical_worktree_path(&entry.path) == path
+}
+
+fn is_stale(record: &WorkspaceRecord, entries: &[wt_sys::GitWorktreeEntry]) -> bool {
+    match entries
+        .iter()
+        .find(|entry| matches_worktree(entry, &record.path))
+    {
+        Some(entry) => !entry.locked && (entry.prunable || !record.path.is_dir()),
+        None => true,
+    }
+}
+
+fn reconcile(repo: &Repo, apply: bool) -> WtResult<Value> {
+    let cache = workspace::local_path(&repo.root, ".worktree.toml")?
+        .map(|path| WorktreeConfig::from_file(&path))
+        .transpose()?
+        .unwrap_or_default()
+        .cache;
+    let lock = apply.then(|| repo.lock()).transpose()?;
     let entries = wt_sys::worktree_list_porcelain(&repo.root)?;
-    let records = repo.store.list_workspaces()?;
+    let records = repo.store.list_workspaces_for_repo(&repo.id())?;
     let stale = records
         .iter()
-        .filter(|record| {
-            !entries
-                .iter()
-                .any(|entry| entry.path == record.path && !entry.prunable)
-                || !record.path.exists()
-        })
+        .filter(|record| is_stale(record, &entries))
         .collect::<Vec<_>>();
     let prunable = entries
         .iter()
-        .filter(|entry| entry.prunable)
+        .filter(|entry| entry.prunable && !entry.locked)
         .map(|entry| &entry.path)
         .collect::<Vec<_>>();
-    if apply {
+    let cache_pruned = if apply {
         for record in &stale {
             stop_runtime(repo, record, false)?;
             release(repo, record)?;
         }
         git(&repo.root, &["worktree", "prune", "--expire", "now"])?;
-    }
-    Ok(
-        json!({ "applied": apply, "stale": stale.iter().map(|record| &record.path).collect::<Vec<_>>(), "prunable": prunable }),
-    )
+        drop(lock);
+        wt_sys::prune_dep_cache(
+            None,
+            cache.effective_max_bytes(),
+            cache.effective_max_age_days(),
+        )?
+    } else {
+        CachePruneReport::default()
+    };
+    Ok(json!({
+        "applied": apply,
+        "stale": stale.iter().map(|record| &record.path).collect::<Vec<_>>(),
+        "prunable": prunable,
+        "cache_pruned": cache_pruned,
+    }))
 }
 
 pub fn doctor(agents: bool, probe: bool) -> WtResult<Value> {

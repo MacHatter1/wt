@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use wt_core::{ErrorCode, StructuredError, WtError, WtResult};
 
 #[derive(Parser)]
-#[command(version, about)]
+/// Manage Git worktree workspaces.
+#[command(name = "wt", version = concat!(env!("CARGO_PKG_VERSION"), " (MacHatter1/wt)"))]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -23,19 +24,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Create or recover a workspace.
     Open(Open),
+    /// Provision an existing worktree.
     Adopt(Adopt),
     #[command(name = "_provision", hide = true)]
-    Provision {
-        path: PathBuf,
-    },
+    Provision { path: PathBuf },
     #[command(name = "_hook-adopt", hide = true)]
-    HookAdopt {
-        path: PathBuf,
-    },
+    HookAdopt { path: PathBuf },
+    /// Run a command or start a workspace service.
     Run(Run),
+    /// Show workspace state or read a page of its logs.
     Inspect(Inspect),
+    /// Land or discard a workspace.
     Finish(Finish),
+    /// Initialize workspace configuration and integrations.
     Init {
         #[arg(long)]
         hooks: bool,
@@ -44,6 +47,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Grant trust to the current checkout’s workspace configuration.
     Trust {
         #[arg(long)]
         secrets: bool,
@@ -54,12 +58,42 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// List Git worktrees and their workspace state.
+    #[command(alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke workspace configuration trust for the current checkout.
+    Untrust {
+        #[arg(long)]
+        secrets: bool,
+        #[arg(long)]
+        exec: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove installed Git hooks and agent instructions.
+    Deinit {
+        #[arg(long)]
+        hooks: bool,
+        #[arg(long)]
+        agents: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find or reclaim stale worktrees and dependency caches.
     Gc {
         #[arg(long)]
         apply: bool,
         #[arg(long)]
         json: bool,
     },
+    /// Check Git, filesystem, and workspace integration settings.
     Doctor {
         #[arg(long)]
         agents: bool,
@@ -68,6 +102,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Serve workspace tools over MCP stdio.
     Mcp,
 }
 
@@ -97,17 +132,37 @@ struct Open {
     json: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Adopt {
     path: Option<PathBuf>,
     #[arg(long)]
+    #[serde(default)]
     wait: bool,
     #[arg(long, default_value_t = 120)]
+    #[serde(default = "default_timeout")]
     timeout: u64,
     #[arg(long)]
+    #[serde(default)]
+    force: bool,
+    #[arg(long, hide = true)]
+    #[serde(skip)]
     from_hook: bool,
     #[arg(long)]
+    #[serde(skip)]
     json: bool,
+}
+
+impl Adopt {
+    fn execute(&self) -> WtResult<Value> {
+        workspace::adopt(
+            self.path.as_deref(),
+            self.wait.then(|| Duration::from_secs(self.timeout)),
+            self.force,
+            false,
+        )
+        .and_then(workspace::open_json)
+    }
 }
 
 #[derive(Args, Deserialize)]
@@ -258,15 +313,7 @@ fn execute(action: Action) -> (WtResult<Value>, bool, i32) {
                 let _ = workspace::hook_adopt(args.path.as_deref());
                 return (Ok(Value::Null), false, 0);
             }
-            (
-                workspace::adopt(
-                    args.path.as_deref(),
-                    args.wait.then(|| Duration::from_secs(args.timeout)),
-                    false,
-                )
-                .and_then(workspace::open_json),
-                args.json,
-            )
+            (args.execute(), args.json)
         }
         Action::Provision { path } => (workspace::provision(&path).map(|()| Value::Null), false),
         Action::HookAdopt { path } => (
@@ -295,6 +342,31 @@ fn execute(action: Action) -> (WtResult<Value>, bool, i32) {
             all,
             json,
         } => (admin::trust(secrets || all, exec || all), json),
+        Action::List { json } => (
+            admin::list().map(|value| {
+                if json {
+                    value
+                } else {
+                    admin::list_human(&value)
+                }
+            }),
+            json,
+        ),
+        Action::Untrust {
+            secrets,
+            exec,
+            all,
+            json,
+        } => (admin::untrust(secrets, exec, all), json),
+        Action::Deinit {
+            hooks,
+            agents,
+            all,
+            json,
+        } => {
+            let all = all || !(hooks || agents);
+            (admin::deinit(hooks || all, agents || all), json)
+        }
         Action::Gc { apply, json } => (admin::gc(apply), json),
         Action::Doctor {
             agents,
