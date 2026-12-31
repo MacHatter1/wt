@@ -5,6 +5,10 @@ APFS copy-on-write, clone selected local files, lease ports, and reduce command
 output to compact JSON with a log path for details. It ships as a single Rust
 binary and runs without a daemon or `sudo`.
 
+<p align="center">
+  <img src="docs/assets/wt-explainer.gif" alt="wt open --json clones cached dependencies and local files into a new Git worktree with APFS copy-on-write, leases ports 3000 and 8080, and returns compact JSON. Warm open takes 415 ms. Passing test output drops from an estimated 6,442 tokens to 25." width="620" />
+</p>
+
 ## Install
 
 Use macOS with Git 2.48 or later. APFS is required for copy-on-write cloning.
@@ -186,7 +190,7 @@ files. Compose volumes are removed only with `--delete-volumes`.
   need. In each configured repository, run `wt deinit` to undo hook setup and
   `wt untrust` to revoke local approvals. Review `.worktree.toml` and the
   `AGENTS.md` instructions before removing them through Git.
-- Remove the binary with `brew uninstall wt` or `cargo uninstall wt-cli` for
+- Remove the binary with `brew uninstall wt` or `cargo uninstall wt-engine` for
   those installation methods. For a manually installed binary, remove the
   `wt` executable from your `PATH`.
 
