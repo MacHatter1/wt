@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "wt-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "serde",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "wt-engine-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "wt-engine-exec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fs2",
  "libc",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "wt-engine-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fs2",
  "rusqlite",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "wt-engine-sys"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "globset",
  "libc",

@@ -1,6 +1,6 @@
 {
   "name": "wt-engine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,8 +20,8 @@
     "x64"
   ],
   "optionalDependencies": {
-    "@wt-engine/darwin-arm64": "0.2.0",
-    "@wt-engine/darwin-x64": "0.2.0"
+    "@wt-engine/darwin-arm64": "0.3.0",
+    "@wt-engine/darwin-x64": "0.3.0"
   },
   "engines": {
     "node": ">=18"

@@ -47,7 +47,7 @@ Without `wt`, every new worktree:
 | **Passing test output** (300 lines, est. tokens) | `6,442` tokens | **`25` tokens** | **99.6% fewer tokens** |
 | **Failing test output** (300 lines, est. tokens) | `6,452` tokens | **`76` tokens** | **98.8% fewer tokens** |
 
-> **Why `du -sh` lies on macOS:** `du -sh` counts apparent size per inode and reports `1.5G` for every APFS clone even though data extents are shared on disk. Token estimates use stdout and stderr, and the harness also reports filesystem allocation delta (which includes other volume writes). See [`bench/README.md`](bench/README.md) for measurement details.
+> **Why `du -sh` lies on macOS:** `du -sh` counts apparent size per inode and reports `1.5G` for every APFS clone even though data extents are shared on disk. Run **`wt disk`** (`wt disk --json`) to query APFS physical extents directly via `F_LOG2PHYS_EXT` (no `sudo`) and see true physical bytes on disk, total CoW savings, and reclaimable bytes per worktree. See [`bench/README.md`](bench/README.md) for benchmark measurement details.
 
 ---
 
@@ -222,6 +222,7 @@ verify = "npm --prefix frontend test"
 | `wt open [--base <ref>] [--sparse <dir>] [--request-id <id>] [--json]` | Create and provision an isolated worktree. Repeat `--sparse` for multiple directories. |
 | `wt adopt [path] [--wait] [--timeout <secs>] [--force] [--json]` | Register and provision an existing Git worktree. |
 | `wt list [--json]` / `wt ls` | List the repository's managed workspaces. |
+| `wt disk [--json]` | Report APFS apparent vs. physical disk usage, CoW savings, and reclaimable bytes per worktree. |
 | `wt inspect [workspace] [--log <run_id> --cursor <n>] [--json]` | Read workspace readiness, ports, URLs, service status, and log pages. |
 | `wt run [workspace] [--json] -- <command> [args...]` | Run a command in the workspace with `.env.wt` injected and token-reduced output. |
 | `wt run [workspace] --service <name>` | Start a configured, health-checked service. |

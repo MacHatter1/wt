@@ -1,7 +1,7 @@
 class Wt < Formula
   desc "Provision isolated Git worktrees on macOS"
   homepage "https://github.com/MacHatter1/wt"
-  url "https://github.com/MacHatter1/wt.git", tag: "v0.2.0"
+  url "https://github.com/MacHatter1/wt.git", tag: "v0.3.0"
   license "MIT"
 
   depends_on "rust" => :build
