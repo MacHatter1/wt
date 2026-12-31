@@ -1,0 +1,21 @@
+{
+  "name": "@wt-engine/darwin-arm64",
+  "version": "0.2.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MacHatter1/wt"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/wt"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
